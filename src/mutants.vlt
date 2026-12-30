@@ -1,0 +1,56 @@
+-- cargo-mutants on the change (`--in-diff`), read back compactly (pure).
+
+@derive Debug Clone PartialEq Eq Default
+pub data Mutants
+  pub caught   usize
+  pub missed   (Vec String)
+  pub timeout  (Vec String)
+  pub unviable usize
+
+lines_of : &str -> Vec String
+lines_of text = (((text.lines ()).filter (\l -> !(l.trim ().is_empty ()))).map (\l -> l.to_string ())).collect ()
+
+-- From the texts of mutants.out's caught.txt, missed.txt, timeout.txt and unviable.txt.
+pub mutants_of : &str -> &str -> &str -> &str -> Mutants
+mutants_of caught missed timeout unviable = Mutants {
+  caught = (lines_of caught).len (),
+  missed = lines_of missed,
+  timeout = lines_of timeout,
+  unviable = (lines_of unviable).len (),
+}
+
+-- Whether the change touches Rust that cargo-mutants can mutate.
+pub has_rust : &[String] -> bool
+has_rust changed = changed.iter ().any (\c -> c.ends_with ".rs")
+
+listed : &str -> &[String] -> String
+listed title items =
+  | items.is_empty () = String::new ()
+  | _                 = "{title}:\n{((items.iter ().map (\i -> "  {i}\n")).collect () : Vec String).concat ()}"
+
+pub report : &Mutants -> String
+report m =
+  total = m.caught + m.missed.len () + m.timeout.len () + m.unviable
+  head = "vtest mutants: {total} in the change: {m.caught} caught, {m.missed.len ()} missed, {m.timeout.len ()} timed out, {m.unviable} unviable\n"
+  "{head}{listed "missed" (&m.missed)}{listed "timed out" (&m.timeout)}"
+
+-- 0 when every viable mutant was caught, else 1.
+pub code_of : &Mutants -> u8
+code_of m =
+  | m.missed.is_empty () && m.timeout.is_empty () = 0
+  | _                                             = 1
+
+test "a compact report and its status"
+  m = mutants_of "a\nb\n" "src/lib.rs:3:5: replace f -> bool with true\n" "" "c\n\n"
+  assert_eq! \-> m.caught \-> 2
+  assert_eq! \-> m.unviable \-> 1
+  assert_eq! \-> report (&m) \-> "vtest mutants: 4 in the change: 2 caught, 1 missed, 0 timed out, 1 unviable\nmissed:\n  src/lib.rs:3:5: replace f -> bool with true\n"
+  assert_eq! \-> code_of (&m) \-> 1
+  t = mutants_of "" "" "src/a.rs:1:1: x\n" ""
+  assert_eq! \-> code_of (&t) \-> 1
+  assert! \-> (report (&t)).ends_with "timed out:\n  src/a.rs:1:1: x\n"
+  assert_eq! \-> code_of (&Mutants::default ()) \-> 0
+
+test "only Rust can be mutated"
+  assert! \-> has_rust (&["a.vlt".to_string (), "b.rs".to_string ()])
+  assert! \-> !(has_rust (&["a.vlt".to_string ()]))

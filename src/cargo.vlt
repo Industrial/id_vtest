@@ -1,0 +1,164 @@
+-- The cargo workspace, from `cargo metadata --format-version 1 --no-deps` (pure).
+
+import std::collections::BTreeSet
+
+import serde_json::Value
+
+-- A build target: `lib` (any library kind), `bin`, `test`, `bench`, `example`
+-- or `build` (the build script), and its root file relative to the git root.
+@derive Debug Clone PartialEq Eq
+pub data Target
+  pub name String
+  pub kind String
+  pub src  String
+
+@derive Debug Clone PartialEq Eq
+pub data Pkg
+  pub name    String
+  pub dir     String
+  pub targets (Vec Target)
+  pub deps    (Vec String)
+
+-- `dir`: the workspace root relative to the git root ("" when they are the same).
+@derive Debug Clone PartialEq Eq
+pub data Workspace
+  pub dir  String
+  pub pkgs (Vec Pkg)
+
+-- `path` relative to `root` ("" for `root` itself); None when it is outside.
+pub relative : &str -> &str -> Option String
+relative root path =
+  prefix = "{root}/"
+  | path == root                       = Some (String::new ())
+  | path.starts_with (prefix.as_str ()) = Some $ (&path[prefix.len () .. path.len ()]).to_string ()
+  | _                                  = None
+
+parent : &str -> String
+parent path =
+  | path.rfind '/' is Some i = (&path[0 .. i]).to_string ()
+  | _                        = String::new ()
+
+kind_of : &Value -> String
+kind_of target =
+  first = ((((target.get "kind").and_then (\k -> k.as_array ())).and_then (\a -> a.first ())).and_then (\k -> k.as_str ())).unwrap_or ""
+  | first == "custom-build"                                  = "build".to_string ()
+  | first == "bin" || first == "test" || first == "bench" || first == "example" = first.to_string ()
+  | _                                                        = "lib".to_string ()
+
+text_of : &Value -> &str -> String
+text_of v key = (((v.get key).and_then (\s -> s.as_str ())).unwrap_or "").to_string ()
+
+list_of : &Value -> &str -> Vec Value
+list_of v key = (((v.get key).and_then (\a -> a.as_array ())).cloned ()).unwrap_or_default ()
+
+target_of : &str -> &Value -> Target
+target_of root t = Target {
+  name = text_of t "name",
+  kind = kind_of t,
+  src = (relative root (&text_of t "src_path")).unwrap_or_else (\-> text_of t "src_path"),
+}
+
+pkg_of : &str -> &Value -> Option Pkg
+pkg_of root p =
+  dir = relative root $ &parent (&text_of p "manifest_path")
+  dir.map (\d -> Pkg {
+    name = text_of p "name",
+    dir = d,
+    targets = ((list_of p "targets").iter ().map (\t -> target_of root t)).collect (),
+    deps = ((list_of p "dependencies").iter ().map (\x -> text_of x "name")).collect (),
+  })
+
+-- The workspace in `json`, its paths made relative to the git root `root`.
+-- A package outside the git work tree is left out: no change can reach it.
+pub workspace_of : &str -> &str -> Result Workspace String
+workspace_of json root =
+  | serde_json::from_str json is Err e = Err "cargo metadata is not JSON: {e}"
+  | serde_json::from_str json is Ok v = 
+    doc = v : Value
+    | (relative root (&text_of (&doc) "workspace_root")) is Some dir =
+      pkgs = ((list_of (&doc) "packages").iter ().filter_map (\p -> pkg_of root p)).collect () : Vec Pkg
+      members = (pkgs.iter ().map (\p -> p.name.clone ())).collect () : BTreeSet String
+      -- Only dependencies on members matter: the others do not change with the work tree.
+      kept = (pkgs.into_iter ().map (\p -> only_members p (&members))).collect ()
+      Ok Workspace {
+        dir,
+        pkgs = kept,
+      }
+    | _ = Err ("the cargo workspace is outside the git work tree".to_string ())
+
+only_members : Pkg -> &BTreeSet String -> Pkg
+only_members p members =
+  mut q = p
+  q.deps := ((q.deps.iter ().filter (\d -> members.contains (d.as_str ()))).cloned ()).collect ()
+  q
+
+-- Whether `path` is `dir` or inside it ("" holds everything).
+pub inside : &str -> &str -> bool
+inside dir path = dir.is_empty () || path == dir || path.starts_with ("{dir}/".as_str ())
+
+-- The package a path belongs to: the deepest package directory holding it.
+pub owner : &Workspace -> &str -> Option Pkg
+owner ws path =
+  mut best = None : Option Pkg
+  mut it = ws.pkgs.iter ()
+  loop
+    Some p = it.next () else break
+    deeper = (best.as_ref ().map (\b -> p.dir.len () > b.dir.len ())).unwrap_or true
+    | inside (&ws.dir) path && inside (&p.dir) path && deeper = best := Some (p.clone ())
+  best
+
+-- Every package that depends on one in `changed`, directly or through others
+-- (`changed` itself left out).
+pub dependents : &Workspace -> &BTreeSet String -> BTreeSet String
+dependents ws changed =
+  mut reached = changed.clone ()
+  mut grew = true
+  loop
+    | !grew =
+      break
+    grew := false
+    mut it = ws.pkgs.iter ()
+    loop
+      Some p = it.next () else break
+      | !reached.contains (&p.name) && p.deps.iter ().any (\d -> reached.contains (d)) =
+        reached.insert (p.name.clone ())
+        grew := true
+  ((reached.into_iter ()).filter (\n -> !changed.contains (n))).collect ()
+
+@cfg test
+sample : String
+sample = "{{\"workspace_root\": \"/r/ws\", \"packages\": [{{\"name\": \"a\", \"manifest_path\": \"/r/ws/a/Cargo.toml\", \"targets\": [{{\"name\": \"a\", \"kind\": [\"lib\"], \"src_path\": \"/r/ws/a/src/lib.rs\"}}, {{\"name\": \"build-script-build\", \"kind\": [\"custom-build\"], \"src_path\": \"/r/ws/a/build.rs\"}}], \"dependencies\": [{{\"name\": \"serde\"}}]}}, {{\"name\": \"b\", \"manifest_path\": \"/r/ws/b/Cargo.toml\", \"targets\": [{{\"name\": \"b\", \"kind\": [\"bin\"], \"src_path\": \"/r/ws/b/src/main.rs\"}}, {{\"name\": \"it\", \"kind\": [\"test\"], \"src_path\": \"/r/ws/b/tests/it.rs\"}}, {{\"name\": \"e\", \"kind\": [\"example\"], \"src_path\": \"/r/ws/b/examples/e.rs\"}}, {{\"name\": \"x\", \"kind\": [\"bench\"], \"src_path\": \"/r/ws/b/benches/x.rs\"}}], \"dependencies\": [{{\"name\": \"a\"}}]}}, {{\"name\": \"c\", \"manifest_path\": \"/r/ws/b/c/Cargo.toml\", \"targets\": [{{\"name\": \"c\", \"kind\": [\"proc-macro\"], \"src_path\": \"/r/ws/b/c/src/lib.rs\"}}], \"dependencies\": [{{\"name\": \"b\"}}]}}, {{\"name\": \"far\", \"manifest_path\": \"/elsewhere/Cargo.toml\", \"targets\": [], \"dependencies\": []}}]}}".to_string ()
+
+test "a workspace from cargo metadata, relative to the git root"
+  ws = (workspace_of (&sample ()) "/r").expect "parses"
+  assert_eq! \-> ws.dir \-> "ws"
+  names = (ws.pkgs.iter ().map (\p -> p.name.as_str ())).collect () : Vec &str
+  assert_eq! \-> names \-> ["a", "b", "c"].to_vec ()
+  a = &ws.pkgs[0]
+  assert_eq! \-> a.dir \-> "ws/a"
+  assert! \-> a.deps.is_empty ()
+  assert_eq! \-> a.targets[0].src \-> "ws/a/src/lib.rs"
+  assert_eq! \-> a.targets[1].kind \-> "build"
+  kinds = (ws.pkgs[1].targets.iter ().map (\t -> t.kind.as_str ())).collect () : Vec &str
+  assert_eq! \-> kinds \-> ["bin", "test", "example", "bench"].to_vec ()
+  assert_eq! \-> ws.pkgs[2].targets[0].kind \-> "lib"
+  assert_eq! \-> ws.pkgs[1].deps \-> ["a".to_string ()].to_vec ()
+
+test "what is not a workspace inside the work tree"
+  assert! \-> (workspace_of "nope" "/r").is_err ()
+  assert! \-> (workspace_of "{{\"workspace_root\": \"/x\", \"packages\": []}}" "/r").is_err ()
+  same = (workspace_of "{{\"workspace_root\": \"/r\", \"packages\": []}}" "/r").expect "parses"
+  assert_eq! \-> same.dir \-> ""
+
+test "the owner is the deepest package, and dependents are transitive"
+  ws = (workspace_of (&sample ()) "/r").expect "parses"
+  assert_eq! \-> ((owner (&ws) "ws/b/c/src/lib.rs").map (\p -> p.name)) \-> Some ("c".to_string ())
+  assert_eq! \-> ((owner (&ws) "ws/b/src/main.rs").map (\p -> p.name)) \-> Some ("b".to_string ())
+  assert_eq! \-> owner (&ws) "ws/README.md" \-> None
+  assert_eq! \-> owner (&ws) "ws/bb/x.rs" \-> None
+  seed = ["a".to_string ()].into_iter ().collect () : BTreeSet String
+  deps = (dependents (&ws) (&seed)).into_iter ().collect () : Vec String
+  assert_eq! \-> deps \-> ["b".to_string (), "c".to_string ()].to_vec ()
+  leaf = ["c".to_string ()].into_iter ().collect () : BTreeSet String
+  assert! \-> (dependents (&ws) (&leaf)).is_empty ()
+  assert_eq! \-> parent "x" \-> ""

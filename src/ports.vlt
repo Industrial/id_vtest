@@ -15,6 +15,40 @@ pub class Printer
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
 
+-- A command: the program, its arguments, the directory it runs in.
+@derive Debug Clone PartialEq Eq
+pub data Call
+  pub program String
+  pub args    (Vec String)
+  pub dir     String
+
+-- What a captured command did. `code` is None when it could not start or a
+-- signal ended it.
+@derive Debug Clone PartialEq Eq Default
+pub data Ran
+  pub code (Option i32)
+  pub out  String
+  pub err  String
+
+-- Running commands: captured (`run`), or with the terminal as its output
+-- (`attach`, which answers the exit status).
+pub class Spawner
+  run    : &Self -> Call -> Effect Ran Never
+  attach : &Self -> Call -> Effect (Option i32) Never
+
+-- Files: a whole text file (None when it cannot be read), its age in
+-- milliseconds since the epoch (None when it is not there), writing one
+-- (false when that failed), and a fresh scratch directory.
+pub class Disk
+  read     : &Self -> String -> Effect (Option String) Never
+  modified : &Self -> String -> Effect (Option u128) Never
+  write    : &Self -> String -> String -> Effect bool Never
+  scratch  : &Self -> Effect String Never
+
+-- Milliseconds since the epoch.
+pub class Ticker
+  now : &Self -> Effect u128 Never
+
 @derive Clone
 pub newtype Stdout = Stdout
   pub inner (Arc (dyn Printer + Send + Sync))
@@ -27,7 +61,19 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype Shell = Shell
+  pub inner (Arc (dyn Spawner + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+@derive Clone
+pub newtype Files = Files
+  pub inner (Arc (dyn Disk + Send + Sync))
+
+@derive Clone
+pub newtype Clock = Clock
+  pub inner (Arc (dyn Ticker + Send + Sync))
+
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Shell, Files, Clock)
+
+pub env : Stdout -> Stderr -> Exit -> Shell -> Files -> Clock -> AppEnv
+env out err exit sh fs clock = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new sh) (HCons (Arc::new fs) (HCons (Arc::new clock) HNil)))))

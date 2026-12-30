@@ -1,0 +1,80 @@
+-- What git says changed, read without touching anything (pure).
+
+import std::collections::{BTreeMap, BTreeSet}
+
+-- The git arguments for the change against `base`: the work tree against HEAD,
+-- or against the merge base of REF and HEAD (what a branch added, not what the
+-- base gained since).
+pub against : &Option String -> Vec String
+against base =
+  | base is Some r = ["--merge-base".to_string (), r.clone ()].to_vec ()
+  | _              = ["HEAD".to_string ()].to_vec ()
+
+-- `git diff --name-only -z` or `git ls-files -z`: the paths, NUL-separated.
+pub names_of : &str -> Vec String
+names_of text = (((text.split '\0').filter (\p -> !(p.is_empty ()))).map (\p -> p.to_string ())).collect ()
+
+-- Every changed path once, sorted.
+pub changed : &[String] -> &[String] -> Vec String
+changed diffed untracked =
+  all = ((diffed.iter ()).chain (untracked.iter ())).cloned ().collect () : BTreeSet String
+  all.into_iter ().collect ()
+
+-- The new side of a `@@ -a,b +c,d @@` header: the first line and how many.
+range_of : &str -> Option (usize, usize)
+range_of header =
+  plus = (header.split ' ').find (\w -> w.starts_with '+')
+  | plus is Some w =
+    spec  = &w[1 .. w.len ()]
+    parts = (spec.split ',').collect () : Vec &str
+    start = (parts[0].parse ()).ok () : Option usize
+    count =
+      | parts.len () > 1 = (parts[1].parse ()).ok () : Option usize
+      | _                = Some 1
+    start.zip count
+  | _              = None
+
+-- `git diff -U0`: per file (new path), the lines the change added or rewrote, as
+-- inclusive ranges. A pure deletion adds no lines.
+pub hunks_of : &str -> BTreeMap String (Vec (usize, usize))
+hunks_of text =
+  mut out = BTreeMap::new () : BTreeMap String (Vec (usize, usize))
+  mut file = None : Option String
+  mut it = text.lines ()
+  loop
+    Some line = it.next () else break
+    | line.starts_with "+++ " =
+      path = &line[4 .. line.len ()]
+      | path.starts_with "b/" = file := Some $ (&path[2 .. path.len ()]).to_string ()
+      | _                     = file := None
+    | line.starts_with "@@ " =
+      | (range_of line).zip (file.clone ()) is Some found =
+        ((start, count), f) = found
+        | count > 0 = (out.entry f).or_default ().push ((start, start + count - 1))
+  out
+
+-- Line ranges as text: `3 7-9`.
+pub spans : &[(usize, usize)] -> String
+spans ranges = ((ranges.iter ().map (\r -> span_of r)).collect () : Vec String).join " "
+
+span_of : &(usize, usize) -> String
+span_of r =
+  | r.0 == r.1 = "{r.0}"
+  | _          = "{r.0}-{r.1}"
+
+test "the change's git arguments"
+  assert_eq! \-> against (&None) \-> ["HEAD".to_string ()].to_vec ()
+  assert_eq! \-> against (&Some ("main".to_string ())) \-> ["--merge-base".to_string (), "main".to_string ()].to_vec ()
+
+test "paths from NUL-separated output, merged and sorted"
+  d = names_of "b.rs\0a.rs\0"
+  u = names_of "c.txt\0a.rs\0"
+  assert_eq! \-> changed (&d) (&u) \-> ["a.rs".to_string (), "b.rs".to_string (), "c.txt".to_string ()].to_vec ()
+  assert! \-> (names_of "").is_empty ()
+
+test "added and rewritten lines from a -U0 diff"
+  text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -3 +3 @@ fn x\n-a\n+b\n@@ -10,0 +11,3 @@\n+c\n@@ -20,2 +22,0 @@\n-d\ndiff --git a/gone.rs b/gone.rs\n--- a/gone.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n"
+  h = hunks_of text
+  assert_eq! \-> h.len () \-> 1
+  assert_eq! \-> h.get "src/a.rs" \-> Some (&[(3, 3), (11, 13)].to_vec ())
+  assert_eq! \-> spans (&[(3, 3), (11, 13)]) \-> "3 11-13"

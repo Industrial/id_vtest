@@ -1,45 +1,31 @@
 -- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- function in its own file (diff, cargo, impact, select, plan, cover,
+-- mutants); the effects here only ask git, cargo and vctx, read files and run
+-- the runner, one after the other (`for_each_par`, sequential). Nothing here
+-- loops by hand: the closure over vctx's answers recurses until it has
+-- nothing new to ask.
+--
+--   vtest select   the change, the project, the facts, the decision, printed
+--   vtest run      the same, then the runner's commands through vrun
+--   vtest mutants  cargo-mutants --in-diff on the change
 
-import id_effect::{Effect, Need, Never, need}
+import std::collections::{BTreeMap, BTreeSet}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import id_effect::{Concurrency, Effect, Need, Never, for_each_par, need, succeed}
+
+import crate::cargo::{Workspace, workspace_of}
+import crate::cli::{Command, Opts, USAGE, Verb, parse_args}
+import crate::cover::{lcov_of, untested}
+import crate::diff::{against, changed, hunks_of, names_of}
+import crate::impact::{Reach, leaf, reach_of}
+import crate::mutants::{code_of, has_rust, mutants_of, report}
+import crate::plan::{Runner, Step, count, line_of, plan, render}
+import crate::ports::{AppEnv, Call, Clock, Exit, Files, Ran, Shell, Stderr, Stdout}
+import crate::select::{Facts, Selection, data_files, followed, frontier, seeds, select, select_assay}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
-
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vtemplate {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vtemplate: {why}\n{USAGE}\n",
-    code = 2,
-  }
+-- The capabilities, one effect each.
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,25 +42,508 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
--- Print, then set the status.
+sh : Call -> Effect Ran Never AppEnv
+sh c =
+  s : Need Shell = need ()
+  s.flat_map (move \x -> (x.inner.run c).any_env ())
+
+attached : Call -> Effect (Option i32) Never AppEnv
+attached c =
+  s : Need Shell = need ()
+  s.flat_map (move \x -> (x.inner.attach c).any_env ())
+
+read_file : String -> Effect (Option String) Never AppEnv
+read_file path =
+  f : Need Files = need ()
+  f.flat_map (move \x -> (x.inner.read path).any_env ())
+
+modified_at : String -> Effect (Option u128) Never AppEnv
+modified_at path =
+  f : Need Files = need ()
+  f.flat_map (move \x -> (x.inner.modified path).any_env ())
+
+write_file : String -> String -> Effect bool Never AppEnv
+write_file path text =
+  f : Need Files = need ()
+  f.flat_map (move \x -> (x.inner.write path text).any_env ())
+
+scratch_dir : Effect String Never AppEnv
+scratch_dir =
+  f : Need Files = need ()
+  f.flat_map (move \x -> x.inner.scratch ().any_env ())
+
+now : Effect u128 Never AppEnv
+now =
+  c : Need Clock = need ()
+  c.flat_map (move \x -> x.inner.now ().any_env ())
+
+-- Small pure helpers.
+
+strs : &[&str] -> Vec String
+strs xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+call : &str -> Vec String -> &str -> Call
+call program args dir = Call {
+  program = program.to_string (),
+  args,
+  dir = dir.to_string (),
+}
+
+first_line : &str -> String
+first_line text = ((((text.lines ()).find (\l -> !(l.trim ().is_empty ()))).unwrap_or "no output").trim ()).to_string ()
+
+joined : &str -> &str -> String
+joined dir name =
+  | name.is_empty ()                = dir.to_string ()
+  | dir.is_empty () || dir == "." = name.to_string ()
+  | _                             = "{dir}/{name}"
+
+ok : &Ran -> bool
+ok r = r.code == Some 0
+
+-- The change: the work tree against HEAD or REF's merge base, untracked files included.
+
+@derive Debug Clone PartialEq Eq Default
+pub data Change
+  pub root      String
+  pub against   String
+  pub changed   (Vec String)
+  pub hunks     (BTreeMap String (Vec (usize, usize)))
+  pub undecided (Option String)
+
+undecided : String -> String -> String -> Change
+undecided root base why = Change {
+  root,
+  against = base,
+  changed = Vec::new (),
+  hunks = BTreeMap::new (),
+  undecided = Some why,
+}
+
+change_of : Option String -> Effect Change Never AppEnv
+change_of base = (sh (call "git" (strs (&["rev-parse", "--show-toplevel"])) ".")).flat_map (move \top -> after_top base top)
+
+base_name : &Option String -> String
+base_name base = base.clone ().unwrap_or ("HEAD".to_string ())
+
+after_top : Option String -> Ran -> Effect Change Never AppEnv
+after_top base top =
+  | !(ok (&top)) = succeed (undecided (".".to_string ()) (base_name (&base)) "not a git work tree: {first_line (&top.err)}")
+  | _            =
+    root = top.out.trim ().to_string ()
+    args = [strs (&["diff", "--name-only", "--no-renames", "-z"]), against (&base)].concat ()
+    (sh (call "git" args (&root))).flat_map (move \names -> after_names base root names)
+
+after_names : Option String -> String -> Ran -> Effect Change Never AppEnv
+after_names base root names =
+  | !(ok (&names)) = succeed (undecided root (base_name (&base)) "git diff against {base_name (&base)}: {first_line (&names.err)}")
+  | _              = (sh (call "git" (strs (&["ls-files", "--others", "--exclude-standard", "-z"])) (&root))).flat_map (move \others -> after_others base root names others)
+
+after_others : Option String -> String -> Ran -> Ran -> Effect Change Never AppEnv
+after_others base root names others =
+  args = [strs (&["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff"]), against (&base)].concat ()
+  (sh (call "git" args (&root))).map (move \lines -> Change {
+    root,
+    against = base_name (&base),
+    changed = changed (&names_of (&names.out)) (&names_of (&others.out)),
+    hunks = hunks_of (&lines.out),
+    undecided = None,
+  })
+
+-- The project: a cargo workspace, assay suites, or neither.
+
+@derive Debug Clone PartialEq Eq
+pub data Project
+  = Cargo Workspace String
+  | Suites (Vec String)
+  | Broken String
+  | Bare
+
+project_of : Change -> Effect Project Never AppEnv
+project_of ch =
+  dir = ch.root.clone ()
+  (sh (call "cargo" (strs (&["metadata", "--format-version", "1", "--no-deps"])) (&dir))).flat_map (move \meta -> after_meta ch meta)
+
+after_meta : Change -> Ran -> Effect Project Never AppEnv
+after_meta ch meta =
+  | ok (&meta) =
+    | workspace_of (&meta.out) (&ch.root) is Ok ws = succeed (Project::Cargo (ws.clone ()) (joined (&ch.root) (&ws.dir)))
+    | workspace_of (&meta.out) (&ch.root) is Err why = succeed (Project::Broken why)
+  | meta.err.contains "could not find `Cargo.toml`" || meta.code.is_none () =
+    (sh (call "git" (strs (&["ls-files", "-z", "--", "*.assay.nix"])) (&ch.root))).map (move \found -> suites_of found)
+  | _ = succeed (Project::Broken "cargo metadata: {first_line (&meta.err)}")
+
+suites_of : Ran -> Project
+suites_of found =
+  suites = names_of (&found.out)
+  | ok (&found) && !suites.is_empty () = Project::Suites suites
+  | _                                  = Project::Bare
+
+-- The facts: what names each changed data file, what vctx says each source file reaches.
+
+-- `git grep` for a file's name in the files the globs match: Some names, or None
+-- when the search failed.
+grep_of : String -> Vec String -> String -> Effect (String, Option (Vec String)) Never AppEnv
+grep_of root globs file =
+  name = (((file.rsplit ('/')).next ()).unwrap_or "").to_string ()
+  args = [strs (&["grep", "-l", "-z", "--untracked", "-F", "-e"]), [name].to_vec (), strs (&["--"]), globs].concat ()
+  (sh (call "git" args (&root))).map (move \r -> (file.clone (), grepped (&r) (&file)))
+
+grepped : &Ran -> &str -> Option (Vec String)
+grepped r file =
+  | r.code == Some 0 = Some ((((names_of (&r.out)).into_iter ()).filter (\n -> n != file)).collect ())
+  | r.code == Some 1 = Some (Vec::new ())
+  | _                = None
+
+refs_of : String -> Vec String -> Vec String -> Effect (BTreeMap String (Vec String)) Never AppEnv
+refs_of root globs files = (for_each_par files (move \f -> grep_of (root.clone ()) (globs.clone ()) f) Concurrency::Sequential).map (\found -> known found)
+
+known : Vec (String, Option (Vec String)) -> BTreeMap String (Vec String)
+known found = ((found.into_iter ()).filter_map (\f -> f.1.map (move \n -> (f.0, n)))).collect ()
+
+-- Which reached files have their reach followed: a package's source, or Nix.
+@derive Debug Clone PartialEq Eq
+pub data Keep
+  = Sources Workspace
+  | Nix
+
+keeps : &Keep -> &str -> bool
+keeps keep file =
+  | keep is Keep::Sources ws = followed ws file
+  | _                        = file.ends_with ".nix"
+
+impact_of : String -> String -> Effect (String, Reach) Never AppEnv
+impact_of root file = (sh (call "vctx" ([strs (&["impact"]), [file.clone ()].to_vec (), strs (&["--limit", "1000"])].concat ()) (&root))).map (move \r -> (file.clone (), answered (&r)))
+
+answered : &Ran -> Reach
+answered r =
+  | ok r = reach_of (&r.out)
+  | _    = Reach::default ()
+
+-- vctx's answer for every followed file reached from `starts`, to a fixed point.
+-- A reached file that is not followed is a leaf: its own rules decide its tests.
+grow : String -> Keep -> Vec String -> BTreeMap String Reach -> Effect (BTreeMap String Reach) Never AppEnv
+grow root keep starts reach =
+  next = frontier (&reach) (&starts)
+  mut known = reach
+  mut follow = Vec::new () : Vec String
+  mut it = next.into_iter ()
+  loop
+    Some f = it.next () else break
+    | keeps (&keep) (&f) = follow.push f
+    | _                  =
+      known.insert f (leaf ())
+  | follow.is_empty () = succeed known
+  | _                  =
+    asked = root.clone ()
+    (for_each_par follow (move \f -> impact_of (asked.clone ()) f) Concurrency::Sequential).flat_map (move \answers -> grow root keep starts (merged known answers))
+
+merged : BTreeMap String Reach -> Vec (String, Reach) -> BTreeMap String Reach
+merged known answers =
+  mut out = known
+  out.extend answers
+  out
+
+-- The root file of each library and binary of the packages the seeds are in.
+roots_of : String -> Workspace -> Vec String -> Effect (BTreeMap String String) Never AppEnv
+roots_of root ws starts =
+  owners = ((starts.iter ()).filter_map (\s -> crate::cargo::owner (&ws) s)).collect () : Vec crate::cargo::Pkg
+  srcs = ((((owners.iter ()).flat_map (\p -> p.targets.clone ())).filter (\t -> t.kind == "lib" || t.kind == "bin")).map (\t -> t.src)).collect () : BTreeSet String
+  (for_each_par srcs (move \f -> (read_file (joined (&root) (&f))).map (move \t -> (f.clone (), t.unwrap_or_default ()))) Concurrency::Sequential).map (\all -> all.into_iter ().collect ())
+
+facts_cargo : Change -> Workspace -> Effect Facts Never AppEnv
+facts_cargo ch ws =
+  wanted = data_files (&ws) (&ch.changed)
+  (refs_of (ch.root.clone ()) (strs (&["*.rs", "*.vlt"])) wanted).flat_map (move \refs -> cargo_reach ch ws refs)
+
+cargo_reach : Change -> Workspace -> BTreeMap String (Vec String) -> Effect Facts Never AppEnv
+cargo_reach ch ws refs =
+  base = Facts {
+    changed = ch.changed.clone (),
+    reach = BTreeMap::new (),
+    refs,
+    roots = BTreeMap::new (),
+  }
+  starts = seeds (&ws) (&base)
+  root = ch.root.clone ()
+  | starts.is_empty () = succeed base
+  | _                  = (sh (call "vctx" (strs (&["index"])) (&root))).flat_map (move \_ -> (grow (root.clone ()) (Keep::Sources (ws.clone ())) (starts.clone ()) (BTreeMap::new ())).flat_map (move \reach -> with_roots root ws starts base reach))
+
+with_roots : String -> Workspace -> Vec String -> Facts -> BTreeMap String Reach -> Effect Facts Never AppEnv
+with_roots root ws starts base reach = (roots_of root ws starts).map (move \roots -> Facts {
+  changed = base.changed,
+  reach,
+  refs = base.refs,
+  roots,
+})
+
+facts_assay : Change -> Effect Facts Never AppEnv
+facts_assay ch =
+  wanted = ((ch.changed.iter ()).filter (\c -> !(c.ends_with ".nix"))).cloned ().collect () : Vec String
+  (refs_of (ch.root.clone ()) (strs (&["*.nix"])) wanted).flat_map (move \refs -> assay_reach ch refs)
+
+assay_reach : Change -> BTreeMap String (Vec String) -> Effect Facts Never AppEnv
+assay_reach ch refs =
+  starts = ((((ch.changed.iter ()).filter (\c -> c.ends_with ".nix")).cloned ()).chain ((refs.values ()).flatten ().cloned ())).collect () : Vec String
+  root = ch.root.clone ()
+  (sh (call "vctx" (strs (&["index"])) (&root))).flat_map (move \_ -> (grow (root.clone ()) Keep::Nix (starts.clone ()) (BTreeMap::new ())).map (move \reach -> Facts {
+    changed = ch.changed.clone (),
+    reach,
+    refs,
+    roots = BTreeMap::new (),
+  }))
+
+-- The decision, with what is needed to print and run it.
+
+@derive Debug Clone PartialEq Eq
+pub data Decided
+  pub change    Change
+  pub project   Project
+  pub selection Selection
+
+decided : Change -> Project -> Selection -> Decided
+decided change project selection = Decided {
+  change,
+  project,
+  selection,
+}
+
+decide : Option String -> Effect Decided Never AppEnv
+decide base = (change_of base).flat_map (move \ch -> (project_of (ch.clone ())).flat_map (move \p -> decide_on ch p))
+
+decide_on : Change -> Project -> Effect Decided Never AppEnv
+decide_on ch p =
+  | ch.undecided.clone () is Some why = succeed (decided (ch.clone ()) (p.clone ()) (Selection::All why))
+  | &p is Project::Cargo ws _         =
+    w = ws.clone ()
+    (facts_cargo (ch.clone ()) (ws.clone ())).map (move \f -> decided (ch.clone ()) (p.clone ()) (select (&w) (&f)))
+  | &p is Project::Suites suites      =
+    s = suites.clone ()
+    (facts_assay (ch.clone ())).map (move \f -> decided (ch.clone ()) (p.clone ()) (select_assay (&s) (&f)))
+  | &p is Project::Broken why         = succeed (decided (ch.clone ()) (p.clone ()) (Selection::All (why.clone ())))
+  | _                                 = succeed (decided (ch.clone ()) (p.clone ()) (Selection::All ("no cargo workspace and no assay suites here".to_string ())))
+
+-- What a decision reads like.
+shown : &Decided -> String
+shown d =
+  n = d.change.changed.len ()
+  | &d.project is Project::Suites _ = render (&d.selection) n (&d.change.against) "suite"
+  | _                               = render (&d.selection) n (&d.change.against) "package"
+
+-- Coverage: the changed lines no test runs, when the coverage is of the changed tree.
+
+cover_note : Decided -> Option String -> Effect String Never AppEnv
+cover_note d lcov =
+  | &d.project is Project::Cargo ws dir =
+    explicit = lcov.is_some ()
+    path = lcov.unwrap_or (joined dir "target/cov.lcov")
+    prefix = ws.dir.clone ()
+    (modified_at (path.clone ())).flat_map (move \stamp -> cover_dated d path prefix explicit stamp)
+  | _ = succeed (String::new ())
+
+cover_dated : Decided -> String -> String -> bool -> Option u128 -> Effect String Never AppEnv
+cover_dated d path prefix explicit stamp =
+  | stamp is Some at =
+    files = ((d.change.changed.iter ()).map (\c -> joined (&d.change.root) c)).collect () : Vec String
+    (for_each_par files (\f -> modified_at f) Concurrency::Sequential).flat_map (move \times -> cover_fresh d path prefix at times)
+  | explicit = succeed "vtest: cannot read {path}\n"
+  | _ = succeed (String::new ())
+
+cover_fresh : Decided -> String -> String -> u128 -> Vec (Option u128) -> Effect String Never AppEnv
+cover_fresh d path prefix at times =
+  | times.iter ().any (\t -> t.is_some_and (\m -> m > at)) = succeed "coverage in {path} is older than the change: not used\n"
+  | _ =
+    root = d.change.root.clone ()
+    (sh (call "id_vcov" ([strs (&["report", "--lcov"]), [path.clone ()].to_vec (), strs (&["--format", "lcov"])].concat ()) (&joined (&root) (&prefix)))).flat_map (move \mapped -> cover_text d path prefix mapped)
+
+cover_text : Decided -> String -> String -> Ran -> Effect String Never AppEnv
+cover_text d path prefix mapped =
+  | ok (&mapped) = succeed (cover_lines (&d) (&path) (&prefix) (&mapped.out))
+  | _            = (read_file (path.clone ())).map (move \t -> cover_lines (&d) (&path) (&prefix) (&t.unwrap_or_default ()))
+
+cover_lines : &Decided -> &str -> &str -> &str -> String
+cover_lines d path prefix text =
+  base = joined (&d.change.root) prefix
+  raw = lcov_of text (&base)
+  keyed = ((raw.into_iter ()).map (\kv -> (joined prefix (&kv.0), kv.1))).collect ()
+  crate::cover::render (&untested (&d.change.hunks) (&keyed)) path
+
+-- vtest select
+
+selected : Opts -> Effect () Never AppEnv
+selected opts = (decide (opts.base.clone ())).flat_map (move \d -> (cover_note (d.clone ()) (opts.lcov.clone ())).flat_map (move \note -> (say "{shown (&d)}{note}").flat_map (\_ -> exit_with 0)))
+
+-- vtest run
+
+runner_of : Project -> Effect (Option (Runner, String)) Never AppEnv
+runner_of p =
+  | &p is Project::Cargo _ dir =
+    d = dir.clone ()
+    (sh (call "cargo" (strs (&["nextest", "--version"])) (&d))).map (move \r -> Some (nextest_or (&r), d.clone ()))
+  | &p is Project::Broken _    = succeed (Some (Runner::CargoTest, ".".to_string ()))
+  | &p is Project::Suites _    = succeed (Some (Runner::Assay, ".".to_string ()))
+  | _                          = succeed None
+
+nextest_or : &Ran -> Runner
+nextest_or r =
+  | ok r = Runner::Nextest
+  | _    = Runner::CargoTest
+
+workspace_in : &Project -> Workspace
+workspace_in p =
+  | p is Project::Cargo ws _ = ws.clone ()
+  | _                        = Workspace {
+    dir = String::new (),
+    pkgs = Vec::new (),
+  }
+
+total_in : &Project -> usize
+total_in p =
+  | p is Project::Cargo ws _ = ws.pkgs.len ()
+  | p is Project::Suites s   = s.len ()
+  | _                        = 0
+
+ran_tests : Opts -> Effect () Never AppEnv
+ran_tests opts = (decide (opts.base.clone ())).flat_map (move \d -> (cover_note (d.clone ()) (opts.lcov.clone ())).flat_map (move \note -> (say "{shown (&d)}{note}").flat_map (move \_ -> (runner_of (d.project.clone ())).flat_map (move \r -> run_with d r))))
+
+run_with : Decided -> Option (Runner, String) -> Effect () Never AppEnv
+run_with d runner =
+  | runner is Some (kind, dir) =
+    root = d.change.root.clone ()
+    at =
+      | kind == Runner::Assay = root
+      | _                     = dir
+    steps = plan kind (&workspace_in (&d.project)) (&d.selection)
+    | steps.is_empty () = exit_with 0
+    | _                 = (sh (call "vrun" (strs (&["--version"])) (&at))).flat_map (move \v -> timed d steps at (ok (&v)))
+  | _ =
+    (warn ("vtest: nothing to run tests with: no cargo workspace and no assay suites here\n".to_string ())).flat_map (\_ -> exit_with 2)
+
+-- A step as the command that runs it: through vrun when it is there.
+through : &Step -> &str -> bool -> Call
+through s dir vrun =
+  | vrun = call "vrun" ([strs (&["--"]), [s.program.clone ()].to_vec (), s.args.clone ()].concat ()) dir
+  | _    = call (&s.program) (s.args.clone ()) dir
+
+timed : Decided -> Vec Step -> String -> bool -> Effect () Never AppEnv
+timed d steps dir vrun = now ().flat_map (move \start -> (for_each_par steps (move \s -> one_step (dir.clone ()) vrun s) Concurrency::Sequential).flat_map (move \codes -> finished d start codes))
+
+finished : Decided -> u128 -> Vec (Option i32) -> Effect () Never AppEnv
+finished d start codes = now ().flat_map (move \end -> ended d start end codes)
+
+ended : Decided -> u128 -> u128 -> Vec (Option i32) -> Effect () Never AppEnv
+ended d start end codes =
+  code = status_of (&codes)
+  n = count (&d.selection) (total_in (&d.project))
+  secs = (end - start) / 100
+  (say "vtest: {n} selected, exit {code} in {secs / 10}.{secs % 10}s\n").flat_map (move \_ -> exit_with code)
+
+-- The first failure's status (1 for a command that could not start or was killed), else 0.
+pub status_of : &[Option i32] -> u8
+status_of codes =
+  | (codes.iter ()).find (\c -> **c != Some 0) is Some bad = failure_of (*bad)
+  | _                                                     = 0
+
+failure_of : Option i32 -> u8
+failure_of code =
+  small = (code.and_then (\c -> (u8::try_from c).ok ())).unwrap_or 1
+  | small == 0 = 1
+  | _          = small
+
+-- vtest mutants
+
+mutated : Opts -> Effect () Never AppEnv
+mutated opts = (change_of (opts.base.clone ())).flat_map (move \ch -> (project_of (ch.clone ())).flat_map (move \p -> mutate ch p))
+
+mutate : Change -> Project -> Effect () Never AppEnv
+mutate ch p =
+  | ch.undecided.clone () is Some why = refuse "vtest mutants: {why}\n"
+  | !(has_rust (&ch.changed))         = (say ("vtest mutants: no Rust in the change (cargo-mutants mutates .rs; .vlt becomes Rust in OUT_DIR, which it does not mutate)\n".to_string ())).flat_map (\_ -> exit_with 0)
+  | &p is Project::Cargo _ dir        =
+    d = dir.clone ()
+    (sh (call "cargo" (strs (&["mutants", "--version"])) (&d))).flat_map (move \v -> with_mutants ch d v)
+  | _                                 = refuse ("vtest mutants: not a cargo workspace\n".to_string ())
+
+refuse : String -> Effect () Never AppEnv
+refuse why = (warn why).flat_map (\_ -> exit_with 2)
+
+with_mutants : Change -> String -> Ran -> Effect () Never AppEnv
+with_mutants ch dir v =
+  | !(ok (&v)) = refuse ("vtest mutants: cargo-mutants is not installed (cargo install cargo-mutants, or nix shell nixpkgs#cargo-mutants)\n".to_string ())
+  | _          =
+    base = if_head (&ch.against)
+    args = [strs (&["diff", "--no-renames", "--no-color", "--no-ext-diff"]), against (&base)].concat ()
+    (sh (call "git" args (&ch.root))).flat_map (move \diff -> scratch_dir ().flat_map (move \tmp -> diffed dir diff tmp))
+
+if_head : &str -> Option String
+if_head name =
+  | name == "HEAD" = None
+  | _              = Some (name.to_string ())
+
+diffed : String -> Ran -> String -> Effect () Never AppEnv
+diffed dir diff tmp =
+  patch = "{tmp}/change.diff"
+  (write_file (patch.clone ()) (diff.out.clone ())).flat_map (move \written -> mutants_run dir tmp patch written)
+
+mutants_run : String -> String -> String -> bool -> Effect () Never AppEnv
+mutants_run dir tmp patch written =
+  | !written = refuse "vtest mutants: cannot write {patch}\n"
+  | _        =
+    args = [strs (&["mutants", "--no-shuffle", "--in-diff"]), [patch.clone ()].to_vec (), strs (&["-o"]), [tmp.clone ()].to_vec ()].concat ()
+    (say "vtest: cargo {args.join " "}\n").flat_map (move \_ -> (sh (call "cargo" args (&dir))).flat_map (move \r -> mutants_read tmp r))
+
+mutants_read : String -> Ran -> Effect () Never AppEnv
+mutants_read tmp r =
+  out = "{tmp}/mutants.out"
+  names = strs (&["caught.txt", "missed.txt", "timeout.txt", "unviable.txt"])
+  (for_each_par names (move \n -> read_file "{out}/{n}") Concurrency::Sequential).flat_map (move \texts -> mutants_report r texts)
+
+mutants_report : Ran -> Vec (Option String) -> Effect () Never AppEnv
+mutants_report r texts =
+  | texts.iter ().all (\t -> t.is_none ()) = refuse "vtest mutants: cargo-mutants wrote no results (exit {r.code.unwrap_or (-1)}): {first_line (&r.err)}\n"
+  | _                                      =
+    t = ((texts.iter ().map (\t -> t.clone ().unwrap_or_default ())).collect ()) : Vec String
+    m = mutants_of (&t[0]) (&t[1]) (&t[2]) (&t[3])
+    code = code_of (&m)
+    (say (report (&m))).flat_map (move \_ -> exit_with code)
+
+-- The program: the arguments (the program's name left out) to what it does.
 pub program : Vec String -> Effect () Never AppEnv
 program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+  parsed = parse_args (&args)
+  | parsed is Ok command = dispatch command
+  | parsed is Err why    = (warn "vtest: {why}\n{USAGE}\n").flat_map (\_ -> exit_with 2)
 
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+dispatch : Command -> Effect () Never AppEnv
+dispatch command =
+  | command is Command::Help          = (say "{USAGE}\n").flat_map (\_ -> exit_with 0)
+  | command is Command::Version       = (say "vtest {VERSION}\n").flat_map (\_ -> exit_with 0)
+  | command is Command::Act verb opts = act verb opts
+
+act : Verb -> Opts -> Effect () Never AppEnv
+act verb opts =
+  | verb == Verb::Select = selected opts
+  | verb == Verb::Run    = ran_tests opts
+  | _                    = mutated opts
+
+-- One step: its line, then the command with the terminal as its output.
+one_step : String -> bool -> Step -> Effect (Option i32) Never AppEnv
+one_step dir vrun s = (say "vtest: {line_of (&s)}\n").flat_map (move \_ -> attached (through (&s) (&dir) vrun))
+
+-- In-memory capabilities: printers, an exit status, scripted commands, files and
+-- a clock that record what they were given.
 
 @cfg test
 import std::sync::{Arc, Mutex, PoisonError}
 
 @cfg test
+import std::sync::atomic::{AtomicU64, Ordering}
+
+@cfg test
 import id_effect::{Layer, run_test, sync}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+import crate::ports::{Disk, Exiting, Printer, Spawner, Ticker, env}
 
 @cfg test
 data Recorder
@@ -105,20 +574,119 @@ store cell code =
   *held := Some code
   ()
 
--- What a run printed and the status it set.
+-- What the scripted machine answers: captured commands by their line, attached
+-- ones' statuses, and files with their age.
+@derive Clone Default
+@cfg test
+data World
+  runs  (BTreeMap String Ran)
+  codes (BTreeMap String (Option i32))
+  files (BTreeMap String (String, u128))
+
+@cfg test
+key_of : &Call -> String
+key_of c = "{c.program} {c.args.join " "}"
+
+@cfg test
+push : &Mutex (Vec String) -> String -> ()
+push log line =
+  (log.lock ().unwrap_or_else PoisonError::into_inner).push line
+  ()
+
+@cfg test
+data Script
+  world (Arc World)
+  log   (Arc (Mutex (Vec String)))
+
+@cfg test
+instance Spawner Script
+  run : &Self -> Call -> Effect Ran Never
+  run it c =
+    w = Arc::clone $ &it.world
+    log = Arc::clone $ &it.log
+    sync $ move \-> ran_in (&w) (&log) c
+  attach : &Self -> Call -> Effect (Option i32) Never
+  attach it c =
+    w = Arc::clone $ &it.world
+    log = Arc::clone $ &it.log
+    sync $ move \-> attached_in (&w) (&log) c
+
+@cfg test
+ran_in : &World -> &Mutex (Vec String) -> Call -> Ran
+ran_in w log c =
+  k = key_of (&c)
+  push log "run {k} @{c.dir}"
+  (w.runs.get (&k)).cloned ().unwrap_or_default ()
+
+@cfg test
+attached_in : &World -> &Mutex (Vec String) -> Call -> Option i32
+attached_in w log c =
+  k = key_of (&c)
+  push log "attach {k} @{c.dir}"
+  (w.codes.get (&k)).cloned ().unwrap_or (Some 0)
+
+@cfg test
+instance Disk Script
+  read : &Self -> String -> Effect (Option String) Never
+  read it path =
+    w = Arc::clone $ &it.world
+    sync $ move \-> (w.files.get (&path)).map (\f -> f.0.clone ())
+  modified : &Self -> String -> Effect (Option u128) Never
+  modified it path =
+    w = Arc::clone $ &it.world
+    sync $ move \-> (w.files.get (&path)).map (\f -> f.1)
+  write : &Self -> String -> String -> Effect bool Never
+  write it path text =
+    log = Arc::clone $ &it.log
+    sync $ move \-> wrote (&log) path text
+  scratch : &Self -> Effect String Never
+  scratch it =
+    w = Arc::clone $ &it.world
+    sync $ move \-> scratch_in (&w)
+
+@cfg test
+scratch_in : &World -> String
+scratch_in w =
+  | w.files.contains_key "readonly" = "/readonly".to_string ()
+  | _                               = "/s".to_string ()
+
+@cfg test
+wrote : &Mutex (Vec String) -> String -> String -> bool
+wrote log path text =
+  push log "write {path} {text.len ()}"
+  !(path.starts_with "/readonly")
+
+@cfg test
+data Ticks
+  at (Arc AtomicU64)
+
+@cfg test
+instance Ticker Ticks
+  now : &Self -> Effect u128 Never
+  now it =
+    at = Arc::clone $ &it.at
+    sync $ move \-> u128::from (at.fetch_add 1234 Ordering::SeqCst)
+
+-- What a run printed, the status it set and every command it ran.
 @derive Debug Clone PartialEq Eq
 @cfg test
-data Ran
+data Seen
   out  String
   err  String
   code (Option u8)
+  log  (Vec String)
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
+seen_in : World -> &[&str] -> Seen
+seen_in world args =
   out  = Arc::new $ Mutex::new $ String::new ()
   err  = Arc::new $ Mutex::new $ String::new ()
   code = Arc::new $ Mutex::new None
+  log  = Arc::new $ Mutex::new $ Vec::new ()
+  script = Arc::new (Script {
+    world = Arc::new world,
+    log = Arc::clone $ &log,
+  })
   printed = Stdout {
     inner = Arc::new (Recorder {
       text = Arc::clone $ &out,
@@ -134,29 +702,268 @@ ran args =
       code = Arc::clone $ &code,
     }),
   }
-  layer = Layer::succeed $ env printed warned status
+  shell = Shell {
+    inner = script.clone (),
+  }
+  files = Files {
+    inner = script.clone (),
+  }
+  clock = Clock {
+    inner = Arc::new (Ticks {
+      at = Arc::new (AtomicU64::new 1000),
+    }),
+  }
+  layer = Layer::succeed $ env printed warned status shell files clock
   _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
-  Ran {
+  Seen {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
+    log = (log.lock ().unwrap_or_else PoisonError::into_inner).clone (),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
+@cfg test
+said : i32 -> &str -> Ran
+said code out = Ran {
+  code = Some code,
+  out = out.to_string (),
+  err = String::new (),
+}
 
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vtemplate" \-> "{help.out}"
+@cfg test
+failed : i32 -> &str -> Ran
+failed code err = Ran {
+  code = Some code,
+  out = String::new (),
+  err = err.to_string (),
+}
+
+-- A cargo workspace at /r: a (a leaf of Voltaic modules), b on a, c, d on b.
+@cfg test
+metadata : String
+metadata = "{{\"workspace_root\": \"/r\", \"packages\": [{{\"name\": \"a\", \"manifest_path\": \"/r/a/Cargo.toml\", \"targets\": [{{\"name\": \"a\", \"kind\": [\"lib\"], \"src_path\": \"/r/a/src/lib.rs\"}}, {{\"name\": \"it\", \"kind\": [\"test\"], \"src_path\": \"/r/a/tests/it.rs\"}}], \"dependencies\": []}}, {{\"name\": \"b\", \"manifest_path\": \"/r/b/Cargo.toml\", \"targets\": [{{\"name\": \"b\", \"kind\": [\"lib\"], \"src_path\": \"/r/b/src/lib.rs\"}}], \"dependencies\": [{{\"name\": \"a\"}}]}}, {{\"name\": \"c\", \"manifest_path\": \"/r/c/Cargo.toml\", \"targets\": [{{\"name\": \"c\", \"kind\": [\"bin\"], \"src_path\": \"/r/c/src/main.rs\"}}], \"dependencies\": []}}, {{\"name\": \"d\", \"manifest_path\": \"/r/d/Cargo.toml\", \"targets\": [{{\"name\": \"d\", \"kind\": [\"lib\"], \"src_path\": \"/r/d/src/lib.rs\"}}], \"dependencies\": [{{\"name\": \"b\"}}]}}]}}".to_string ()
+
+@cfg test
+const DIFF_NAMES : &str = "git diff --name-only --no-renames -z HEAD"
+
+@cfg test
+const DIFF_LINES : &str = "git diff -U0 --no-renames --no-color --no-ext-diff HEAD"
+
+@cfg test
+const UNTRACKED : &str = "git ls-files --others --exclude-standard -z"
+
+@cfg test
+const METADATA : &str = "cargo metadata --format-version 1 --no-deps"
+
+-- The workspace with `changed` modified (and `untracked` new), x.vlt imported by y.vlt.
+@cfg test
+cargo_world : &str -> &str -> World
+cargo_world changed untracked =
+  mut w = World::default ()
+  w.runs.insert ("git rev-parse --show-toplevel".to_string ()) (said 0 "/r\n")
+  w.runs.insert (DIFF_NAMES.to_string ()) (said 0 changed)
+  w.runs.insert (UNTRACKED.to_string ()) (said 0 untracked)
+  w.runs.insert (DIFF_LINES.to_string ()) (said 0 "+++ b/a/src/x.vlt\n@@ -3 +3,2 @@\n")
+  w.runs.insert (METADATA.to_string ()) (said 0 (&metadata ()))
+  w.runs.insert ("vctx index".to_string ()) (said 0 "indexed\n")
+  w.runs.insert ("vctx impact a/src/x.vlt --limit 1000".to_string ()) (said 0 "changing a/src/x.vlt reaches 2 other files\nthrough imports:\n  1\ta/src/y.vlt\n  2\ta/src/lib.rs\nthrough its names (x):\n  (none)\n")
+  w.files.insert ("/r/a/src/lib.rs".to_string ()) (("voltaic!(x, y);".to_string (), 1))
+  w
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "help, version and a bad command line"
+  help = seen_in (World::default ()) (&["--help"])
+  assert! \-> help.out.starts_with "usage: vtest select" \-> "{help.out}"
   assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vtemplate {VERSION}\n"
+  version = seen_in (World::default ()) (&["--version"])
+  assert_eq! \-> version.out \-> format! \-> "vtest {VERSION}\n"
+  bad = seen_in (World::default ()) (&["frob"])
+  assert! \-> bad.err.starts_with "vtest: no command named frob\nusage:" \-> "{bad.err}"
+  assert_eq! \-> bad.code \-> Some 2
 
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
-  assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vtemplate: no option named --loud\nusage:" \-> "{r.err}"
+test "select: a leaf crate's change reaches its modules and its dependents"
+  s = seen_in (cargo_world "a/src/x.vlt\0" "") (&["select"])
+  assert_eq! \-> s.out \-> "vtest: 1 changed against HEAD; 3 of 4 packages\n  a  unit x y; integration tests: changed a/src/x.vlt\n  b  all tests: depends on a\n  d  all tests: depends on a\n"
+  assert_eq! \-> s.code \-> Some 0
+
+test "select: outside a git work tree, or a bad base, everything with the reason"
+  mut w = World::default ()
+  w.runs.insert ("git rev-parse --show-toplevel".to_string ()) (failed 128 "fatal: not a git repository\n")
+  w.runs.insert (METADATA.to_string ()) (failed 101 "error: could not find `Cargo.toml` in /x\n")
+  s = seen_in w (&["select"])
+  assert_eq! \-> s.out \-> "vtest: 0 changed against HEAD; all tests: not a git work tree: fatal: not a git repository\n"
+  mut b = cargo_world "" ""
+  b.runs.insert ("git diff --name-only --no-renames -z --merge-base nope".to_string ()) (failed 128 "fatal: bad revision 'nope'\n")
+  t = seen_in b (&["select", "--base", "nope"])
+  assert_eq! \-> t.out \-> "vtest: 0 changed against nope; all tests: git diff against nope: fatal: bad revision 'nope'\n"
+
+test "select: data files are found by name; a failed search selects everything"
+  mut w = cargo_world "README.md\0" "notes.txt\0"
+  w.runs.insert ("git grep -l -z --untracked -F -e README.md -- *.rs *.vlt".to_string ()) (said 0 "a/src/x.vlt\0")
+  w.runs.insert ("git grep -l -z --untracked -F -e notes.txt -- *.rs *.vlt".to_string ()) (said 1 "")
+  s = seen_in w (&["select"])
+  assert_eq! \-> s.out \-> "vtest: 2 changed against HEAD; 3 of 4 packages\n  a  unit x y; integration tests: changed a/src/x.vlt\n  b  all tests: depends on a\n  d  all tests: depends on a\nskipped notes.txt: no code names it\n"
+  t = seen_in (cargo_world "README.md\0" "") (&["select"])
+  assert_eq! \-> t.out \-> "vtest: 1 changed against HEAD; all tests: could not search for what names README.md\n"
+
+test "select: broken metadata, or no project, is everything"
+  mut w = cargo_world "a/src/x.vlt\0" ""
+  w.runs.insert (METADATA.to_string ()) (failed 101 "error: failed to parse manifest\n")
+  s = seen_in w (&["select"])
+  assert_eq! \-> s.out \-> "vtest: 1 changed against HEAD; all tests: cargo metadata: error: failed to parse manifest\n"
+  mut v = cargo_world "a/src/x.vlt\0" ""
+  v.runs.insert (METADATA.to_string ()) (said 0 "{{\"workspace_root\": \"/elsewhere\", \"packages\": []}}")
+  assert! \-> (seen_in v (&["select"])).out.ends_with "all tests: the cargo workspace is outside the git work tree\n"
+  mut bare = cargo_world "x.txt\0" ""
+  bare.runs.insert (METADATA.to_string ()) (failed 101 "error: could not find `Cargo.toml` in /r\n")
+  bare.runs.insert ("git ls-files -z -- *.assay.nix".to_string ()) (said 0 "")
+  b = seen_in (bare.clone ()) (&["select"])
+  assert_eq! \-> b.out \-> "vtest: 1 changed against HEAD; all tests: no cargo workspace and no assay suites here\n"
+  r = seen_in bare (&["run"])
   assert_eq! \-> r.code \-> Some 2
+  assert! \-> r.err.contains "nothing to run tests with" \-> "{r.err}"
+
+test "run: nextest through vrun, one filtered command, the runner's status"
+  mut w = cargo_world "a/src/x.vlt\0" ""
+  w.runs.insert ("cargo nextest --version".to_string ()) (said 0 "cargo-nextest 0.9\n")
+  w.runs.insert ("vrun --version".to_string ()) (said 0 "vrun 0.1\n")
+  line = "vrun -- cargo nextest run --no-fail-fast --no-tests=pass --workspace -E (package(=a) & (kind(lib) | kind(bin) | kind(proc-macro)) & test(/^(x|y)::/)) | (package(=a) & not (kind(lib) | kind(bin) | kind(proc-macro))) | package(=b) | package(=d)"
+  w.codes.insert (line.to_string ()) (Some 3)
+  s = seen_in w (&["run"])
+  assert! \-> s.out.contains "vtest: cargo nextest run --no-fail-fast --no-tests=pass --workspace -E '(package(=a)" \-> "{s.out}"
+  assert! \-> s.out.ends_with "vtest: 3 selected, exit 3 in 1.2s\n" \-> "{s.out}"
+  assert_eq! \-> s.code \-> Some 3
+  want = "attach {line} @/r"
+  assert! \-> s.log.contains (&want) \-> "{s.log.join "; "}"
+
+test "run: cargo test without vrun, a command per target kind"
+  mut w = cargo_world "a/src/x.vlt\0" ""
+  w.runs.insert ("cargo nextest --version".to_string ()) (failed 101 "error: no such command: nextest\n")
+  w.codes.insert ("cargo test -p a --test it".to_string ()) None
+  s = seen_in w (&["run"])
+  attached = ((s.log.iter ()).filter (\l -> l.starts_with "attach")).cloned ().collect () : Vec String
+  assert_eq! \-> attached \-> strings (&["attach cargo test -p a --lib -- x:: y:: @/r", "attach cargo test -p a --test it @/r", "attach cargo test -p b @/r", "attach cargo test -p d @/r"])
+  assert_eq! \-> s.code \-> Some 1
+
+test "run: nothing reached runs nothing and exits 0; broken metadata runs everything"
+  mut w = cargo_world "notes.txt\0" ""
+  w.runs.insert ("git grep -l -z --untracked -F -e notes.txt -- *.rs *.vlt".to_string ()) (said 1 "")
+  w.runs.insert ("cargo nextest --version".to_string ()) (said 0 "")
+  s = seen_in w (&["run"])
+  assert_eq! \-> s.out \-> "vtest: 1 changed against HEAD; no tests reached\nskipped notes.txt: no code names it\n"
+  assert_eq! \-> s.code \-> Some 0
+  mut broken = cargo_world "a/src/x.vlt\0" ""
+  broken.runs.insert (METADATA.to_string ()) (failed 101 "error: bad manifest\n")
+  b = seen_in broken (&["run"])
+  want = "attach cargo test --workspace --no-fail-fast @."
+  assert! \-> b.log.contains (&want.to_string ()) \-> "{b.log.join "; "}"
+
+-- Assay suites, no cargo: lib.nix reaches a.assay.nix.
+@cfg test
+assay_world : World
+assay_world =
+  mut w = World::default ()
+  w.runs.insert ("git rev-parse --show-toplevel".to_string ()) (said 0 "/n\n")
+  w.runs.insert (DIFF_NAMES.to_string ()) (said 0 "lib.nix\0doc.md\0")
+  w.runs.insert (UNTRACKED.to_string ()) (said 0 "")
+  w.runs.insert (DIFF_LINES.to_string ()) (said 0 "")
+  w.runs.insert (METADATA.to_string ()) (failed 101 "error: could not find `Cargo.toml` in /n\n")
+  w.runs.insert ("git ls-files -z -- *.assay.nix".to_string ()) (said 0 "a.assay.nix\0b.assay.nix\0")
+  w.runs.insert ("git grep -l -z --untracked -F -e doc.md -- *.nix".to_string ()) (said 1 "")
+  w.runs.insert ("vctx impact lib.nix --limit 1000".to_string ()) (said 0 "changing lib.nix reaches 1 other files\nthrough imports:\n  1\ta.assay.nix\nthrough its names (x):\n  (none)\n")
+  w
+
+test "assay: the suites the Nix change reaches, one run each"
+  s = seen_in (assay_world ()) (&["run"])
+  assert! \-> s.out.starts_with "vtest: 2 changed against HEAD; 1 of 2 suites\n  a.assay.nix  all tests: reached by the change\nskipped doc.md: no Nix file names it\n" \-> "{s.out}"
+  want = "attach assay run a.assay.nix @/n"
+  assert! \-> s.log.contains (&want.to_string ()) \-> "{s.log.join "; "}"
+  assert_eq! \-> s.code \-> Some 0
+
+-- Coverage of the changed tree: a/src/x.vlt line 4 changed and never ran.
+@cfg test
+covered_world : u128 -> World
+covered_world age =
+  mut w = cargo_world "a/src/x.vlt\0" ""
+  w.files.insert ("/r/a/src/x.vlt".to_string ()) ((String::new (), 5))
+  w.files.insert ("/r/target/cov.lcov".to_string ()) (("SF:/r/a/src/x.vlt\nDA:3,1\nDA:4,0\nend_of_record\n".to_string (), age))
+  w
+
+test "coverage: changed lines no test runs, when the coverage is newer than the change"
+  s = seen_in (covered_world 9) (&["select"])
+  assert! \-> s.out.ends_with "changed lines no test runs (/r/target/cov.lcov):\n  a/src/x.vlt 4\n" \-> "{s.out}"
+  mut mapped = covered_world 9
+  mapped.runs.insert ("id_vcov report --lcov /r/target/cov.lcov --format lcov".to_string ()) (said 0 "SF:a/src/x.vlt\nDA:3,0\nDA:4,0\nend_of_record\n")
+  m = seen_in mapped (&["select"])
+  assert! \-> m.out.ends_with "  a/src/x.vlt 3-4\n" \-> "{m.out}"
+  old = seen_in (covered_world 2) (&["select"])
+  assert! \-> old.out.ends_with "coverage in /r/target/cov.lcov is older than the change: not used\n" \-> "{old.out}"
+  none = seen_in (cargo_world "a/src/x.vlt\0" "") (&["select", "--lcov", "/r/missing.lcov"])
+  assert! \-> none.out.ends_with "vtest: cannot read /r/missing.lcov\n" \-> "{none.out}"
+  quiet = seen_in (cargo_world "a/src/x.vlt\0" "") (&["select"])
+  assert! \-> !quiet.out.contains "cov" \-> "{quiet.out}"
+
+-- cargo-mutants on a Rust change.
+@cfg test
+mutants_world : World
+mutants_world =
+  mut w = cargo_world "b/src/lib.rs\0" ""
+  w.runs.insert ("cargo mutants --version".to_string ()) (said 0 "cargo-mutants 25\n")
+  w.runs.insert ("git diff --no-renames --no-color --no-ext-diff HEAD".to_string ()) (said 0 "diff --git a/b/src/lib.rs b/b/src/lib.rs\n")
+  w
+
+test "mutants: the change's mutants, compactly"
+  mut w = mutants_world ()
+  w.runs.insert ("cargo mutants --no-shuffle --in-diff /s/change.diff -o /s".to_string ()) (said 2 "lots of output\n")
+  w.files.insert ("/s/mutants.out/caught.txt".to_string ()) (("m1\nm2\n".to_string (), 1))
+  w.files.insert ("/s/mutants.out/missed.txt".to_string ()) (("b/src/lib.rs:3:5: replace f -> bool with true\n".to_string (), 1))
+  s = seen_in w (&["mutants"])
+  assert! \-> s.out.ends_with "vtest mutants: 3 in the change: 2 caught, 1 missed, 0 timed out, 0 unviable\nmissed:\n  b/src/lib.rs:3:5: replace f -> bool with true\n" \-> "{s.out}"
+  assert_eq! \-> s.code \-> Some 1
+  want = "write /s/change.diff 41"
+  assert! \-> s.log.contains (&want.to_string ()) \-> "{s.log.join "; "}"
+
+test "mutants: refused without cargo-mutants, results, Rust, git or a workspace"
+  mut absent = mutants_world ()
+  absent.runs.insert ("cargo mutants --version".to_string ()) (failed 101 "no such command\n")
+  a = seen_in absent (&["mutants"])
+  assert! \-> a.err.contains "cargo-mutants is not installed" \-> "{a.err}"
+  assert_eq! \-> a.code \-> Some 2
+  mut silent = mutants_world ()
+  silent.runs.insert ("cargo mutants --no-shuffle --in-diff /s/change.diff -o /s".to_string ()) (failed 4 "baseline failed\n")
+  q = seen_in silent (&["mutants"])
+  assert! \-> q.err.contains "wrote no results (exit 4): baseline failed" \-> "{q.err}"
+  vlt = seen_in (cargo_world "a/src/x.vlt\0" "") (&["mutants"])
+  assert! \-> vlt.out.starts_with "vtest mutants: no Rust in the change" \-> "{vlt.out}"
+  assert_eq! \-> vlt.code \-> Some 0
+  mut nogit = World::default ()
+  nogit.runs.insert ("git rev-parse --show-toplevel".to_string ()) (failed 128 "fatal: no\n")
+  n = seen_in nogit (&["mutants"])
+  assert! \-> n.err.starts_with "vtest mutants: not a git work tree" \-> "{n.err}"
+  mut nix = assay_world ()
+  nix.runs.insert (DIFF_NAMES.to_string ()) (said 0 "x.rs\0")
+  x = seen_in nix (&["mutants"])
+  assert_eq! \-> x.err \-> "vtest mutants: not a cargo workspace\n"
+  mut ro = mutants_world ()
+  ro.files.insert ("readonly".to_string ()) ((String::new (), 0))
+  r = seen_in ro (&["mutants"])
+  assert_eq! \-> r.err \-> "vtest mutants: cannot write /readonly/change.diff\n"
+
+test "mutants: against a base"
+  mut w = mutants_world ()
+  w.runs.insert ("git diff --name-only --no-renames -z --merge-base main".to_string ()) (said 0 "b/src/lib.rs\0")
+  w.runs.insert ("git diff -U0 --no-renames --no-color --no-ext-diff --merge-base main".to_string ()) (said 0 "")
+  w.runs.insert ("git diff --no-renames --no-color --no-ext-diff --merge-base main".to_string ()) (said 0 "d\n")
+  s = seen_in w (&["mutants", "--base", "main"])
+  want = "write /s/change.diff 2"
+  assert! \-> s.log.contains (&want.to_string ()) \-> "{s.log.join "; "}"
+
+test "the first failing status"
+  assert_eq! \-> status_of (&[Some 0, Some 0]) \-> 0
+  assert_eq! \-> status_of (&[Some 0, Some 101, Some 2]) \-> 101
+  assert_eq! \-> status_of (&[None]) \-> 1
+  assert_eq! \-> status_of (&[Some 256]) \-> 1
+  assert_eq! \-> status_of (&[Some (-1)]) \-> 1

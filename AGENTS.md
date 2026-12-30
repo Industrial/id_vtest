@@ -1,7 +1,7 @@
 # Agent instructions
 
-id_vtemplate is one small tool in its own repository: a crate (`id_vtemplate`,
-binary `vtemplate`) and a flake (package, overlay, checks). It is part of a set of
+id_vtest is one small tool in its own repository: a crate (`id_vtest`,
+binary `vtest`) and a flake (package, overlay, checks). It is part of a set of
 `id_v*` tools kept on each other's latest releases by
 [equilibrium](https://github.com/Industrial/equilibrium).
 
@@ -10,7 +10,14 @@ binary `vtemplate`) and a flake (package, overlay, checks). It is part of a set 
 | Path | What |
 |------|------|
 | `src/cli.vlt` | Pure: the command line |
-| `src/ports.vlt` | The capabilities: every way the program touches the world |
+| `src/diff.vlt` | Pure: git's changed paths and changed lines |
+| `src/cargo.vlt` | Pure: the workspace from `cargo metadata`, owners, dependents |
+| `src/impact.vlt` | Pure: `vctx impact` answers (imports, names, complete) |
+| `src/select.vlt` | Pure: the decision, sound or full |
+| `src/plan.vlt` | Pure: runner commands for a selection, and how it reads |
+| `src/cover.vlt` | Pure: changed lines no test runs, from lcov |
+| `src/mutants.vlt` | Pure: cargo-mutants results, compactly |
+| `src/ports.vlt` | The capabilities: printers, exit status, processes, files, clock |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
@@ -61,4 +68,4 @@ A tag `vX.Y.Z` is a release. `publish.yml` checks the tag against Cargo.toml's
 version, creates the GitHub Release, attaches the binary, .crate, SBOM and build
 provenance, and publishes to crates.io (`CARGO_REGISTRY_TOKEN` for the first
 publish, Trusted Publishing after). Tags are not signed. Flake consumers pin the
-tag (`github:Industrial/id_vtemplate/vX.Y.Z`), and equilibrium moves that pin.
+tag (`github:Industrial/id_vtest/vX.Y.Z`), and equilibrium moves that pin.

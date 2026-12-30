@@ -1,0 +1,81 @@
+-- What `vctx impact PATH --limit 1000` says a change to PATH reaches (pure).
+--
+-- Two channels, kept apart: `imports`, every file that imports PATH, directly
+-- or through others; and `names`, the files that use a name only PATH defines
+-- (lexical: a use is the name spelled out). An answer that was cut short
+-- ("+N more", "[N more"), a path the index does not hold, or anything that is
+-- not an answer is `complete = false`: nothing can be proved from it.
+
+@derive Debug Clone PartialEq Eq Default
+pub data Reach
+  pub imports  (Vec String)
+  pub names    (Vec String)
+  pub complete bool
+
+-- An answer that reaches nothing: a file whose reach is not followed.
+pub leaf : Reach
+leaf = Reach {
+  imports = Vec::new (),
+  names = Vec::new (),
+  complete = true,
+}
+
+pub reach_of : &str -> Reach
+reach_of text =
+  mut imports = Vec::new () : Vec String
+  mut names = Vec::new () : Vec String
+  mut answered = false
+  mut cut = false
+  mut section = 0 : u8
+  mut it = text.lines ()
+  loop
+    Some line = it.next () else break
+    | line.starts_with "changing " && line.contains " reaches " =
+      answered := true
+    | line.starts_with "through imports:"   =
+      section := 1
+    | line.starts_with "through its names" =
+      section := 2
+    | line.contains " more: raise limit]" || line.contains " more names: raise limit]" || line.contains ", +" =
+      cut := true
+    | line.starts_with "  " && line.contains '\t' && section > 0 =
+      tail = ((line.split '\t').nth 1).unwrap_or ""
+      mut each = tail.split ", "
+      loop
+        Some f = each.next () else break
+        | f.trim ().is_empty () =
+          ()
+        | section == 1          =
+          imports.push (f.trim ().to_string ())
+        | _                     =
+          names.push (f.trim ().to_string ())
+  Reach {
+    imports,
+    names,
+    complete = answered && !cut,
+  }
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "both channels of an answer"
+  text = "[index 0s old, current]\nchanging src/walk.vlt reaches 3 other files: 2 through imports, 2 through the names it defines\nthrough imports:\n  1\tsrc/index.vlt\n  2\tsrc/app.vlt\nthrough its names (defined only here; used elsewhere in the same crate):\n  held\tsrc/cli.vlt, src/index.vlt\n(2 names it defines are also defined elsewhere, so their uses are not counted: ask uses for one of them)\n"
+  r = reach_of text
+  assert! \-> r.complete
+  assert_eq! \-> r.imports \-> strings (&["src/index.vlt", "src/app.vlt"])
+  assert_eq! \-> r.names \-> strings (&["src/cli.vlt", "src/index.vlt"])
+
+test "nothing reached is still an answer"
+  r = reach_of "changing a.rs reaches 0 other files: 0 through imports, 0 through the names it defines\nthrough imports:\n  (nothing imports it)\nthrough its names (x):\n  (none)\n"
+  assert! \-> r.complete
+  assert! \-> r.imports.is_empty () && r.names.is_empty ()
+  assert! \-> leaf ().complete
+
+test "a cut answer, an unknown path or a refusal proves nothing"
+  cut = reach_of "changing a.rs reaches 9 other files: 0 through imports, 9 through the names it defines\nthrough imports:\n  (nothing imports it)\nthrough its names (x):\n  f\tb.rs, c.rs, d.rs, e.rs, f.rs, g.rs, +3 more\n"
+  assert! \-> !cut.complete
+  limit = reach_of "changing a.rs reaches 2000 other files: 2000 through imports, 0 through the names it defines\nthrough imports:\n  1\tb.rs\n  [1999 more: raise limit]\n"
+  assert! \-> !limit.complete
+  assert! \-> !(reach_of "[index 0s old, current]\na.rs is not in the index\n").complete
+  assert! \-> !(reach_of "").complete

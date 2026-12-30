@@ -1,0 +1,207 @@
+-- The commands that run a selection, and how a selection reads (pure).
+
+import crate::cargo::Workspace
+import crate::select::{Pick, Scope, Selection, Skip}
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Runner
+  = Nextest
+  | CargoTest
+  | Assay
+
+-- One command: the program and its arguments.
+@derive Debug Clone PartialEq Eq
+pub data Step
+  pub program String
+  pub args    (Vec String)
+
+step : &str -> Vec String -> Step
+step program args = Step {
+  program = program.to_string (),
+  args,
+}
+
+strs : &[&str] -> Vec String
+strs xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+-- nextest's filter for one pick.
+filter_of : &Pick -> String
+filter_of p =
+  pkg  = "package(={p.name})"
+  unit = "(kind(lib) | kind(bin) | kind(proc-macro))"
+  | &p.scope is Scope::Part mods integration =
+    mut parts = Vec::new () : Vec String
+    | !mods.is_empty () = parts.push ("({pkg} & {unit} & test(/^({(mods.iter ().cloned ().collect () : Vec String).join "|"})::/))")
+
+    | *integration      = parts.push ("({pkg} & not {unit})")
+    parts.join " | "
+  | _                                         = pkg
+
+-- The cargo test commands for one pick: filters are substrings of test paths.
+cargo_steps : &Workspace -> &Pick -> Vec Step
+cargo_steps ws p =
+  base = strs (&["test", "-p"])
+  mut head = base.clone ()
+  head.push (p.name.clone ())
+  targets = ((ws.pkgs.iter ().find (\q -> q.name == p.name)).map (\q -> q.targets.clone ())).unwrap_or_default ()
+  | &p.scope is Scope::Part mods integration =
+    filters = (mods.iter ().map (\m -> "{m}::")).collect () : Vec String
+    mut out = Vec::new () : Vec Step
+    mut it = targets.iter ()
+    loop
+      Some t = it.next () else break
+      | !filters.is_empty () && t.kind == "lib" =
+        out.push (step "cargo" ([head.clone (), strs (&["--lib", "--"]), filters.clone ()].concat ()))
+      | !filters.is_empty () && t.kind == "bin" =
+        out.push (step "cargo" ([head.clone (), strs (&["--bin"]), [t.name.clone ()].to_vec (), strs (&["--"]), filters.clone ()].concat ()))
+    tests = ((targets.iter ().filter (\t -> t.kind == "test")).map (\t -> t.name.clone ())).collect () : Vec String
+    | *integration && !tests.is_empty () =
+      mut args = head.clone ()
+      mut each = tests.iter ()
+      loop
+        Some t = each.next () else break
+        args.push ("--test".to_string ())
+        args.push (t.clone ())
+      out.push (step "cargo" args)
+    out
+  | _                                         = [step "cargo" head].to_vec ()
+
+-- The commands for a selection; none when nothing is selected.
+pub plan : Runner -> &Workspace -> &Selection -> Vec Step
+plan runner ws sel =
+  | sel is Selection::All _ =
+    | runner == Runner::Nextest   = [step "cargo" (strs (&["nextest", "run", "--no-fail-fast", "--workspace"]))].to_vec ()
+    | runner == Runner::CargoTest = [step "cargo" (strs (&["test", "--workspace", "--no-fail-fast"]))].to_vec ()
+    | _                           = [step "assay" (strs (&["run", "."]))].to_vec ()
+  | sel is Selection::Chosen picks _ _ =
+    | picks.is_empty ()           = Vec::new ()
+    | runner == Runner::Nextest   =
+      expr = ((picks.iter ().map (\p -> filter_of p)).collect () : Vec String).join " | "
+      [step "cargo" ([strs (&["nextest", "run", "--no-fail-fast", "--no-tests=pass", "--workspace", "-E"]), [expr].to_vec ()].concat ())].to_vec ()
+    | runner == Runner::CargoTest = ((picks.iter ().map (\p -> cargo_steps ws p)).collect () : Vec (Vec Step)).concat ()
+    | _                           = (picks.iter ().map (\p -> step "assay" ([strs (&["run"]), [p.name.clone ()].to_vec ()].concat ()))).collect ()
+
+-- A step as one shell-like line (for the report; never run through a shell).
+pub line_of : &Step -> String
+line_of s =
+  quoted = (s.args.iter ().map (\a -> quote a)).collect () : Vec String
+  "{s.program} {quoted.join " "}"
+
+quote : &str -> String
+quote a =
+  plain = !a.is_empty () && a.chars ().all (\c -> c.is_alphanumeric () || "-_=./:,@+".contains c)
+  | plain = a.to_string ()
+  | _     = "'{a.replace "'" "'\\''"}'"
+
+scope_text : &Scope -> String
+scope_text s =
+  | s is Scope::Part mods integration =
+    unit =
+      | mods.is_empty () = String::new ()
+      | _                = "unit {(mods.iter ().cloned ().collect () : Vec String).join " "}"
+    | unit.is_empty () && *integration = "integration tests".to_string ()
+    | *integration                     = "{unit}; integration tests"
+    | _                                = unit
+  | _                                 = "all tests".to_string ()
+
+skip_lines : &[Skip] -> String
+skip_lines skips = ((skips.iter ().map (\s -> "skipped {s.path}: {s.why}\n")).collect () : Vec String).concat ()
+
+-- How a selection reads: one header line, one line per pick, the skipped files.
+-- `unit`: what a pick is ("package" or "suite").
+pub render : &Selection -> usize -> &str -> &str -> String
+render sel changed against unit =
+  head = "vtest: {changed} changed against {against}"
+  | sel is Selection::All why = "{head}; all tests: {why}\n"
+  | sel is Selection::Chosen picks skips total =
+    | picks.is_empty () = "{head}; no tests reached\n{skip_lines skips}"
+    | _                 =
+      width = (picks.iter ().map (\p -> p.name.len ())).max ().unwrap_or 0
+      rows = ((picks.iter ().map (\p -> "  {p.name:<width$}  {scope_text (&p.scope)}: {p.why.join "; "}\n")).collect () : Vec String).concat ()
+      "{head}; {picks.len ()} of {total} {unit}s\n{rows}{skip_lines skips}"
+
+-- How many packages a selection runs.
+pub count : &Selection -> usize -> usize
+count sel total =
+  | sel is Selection::Chosen picks _ _ = picks.len ()
+  | _                                  = total
+
+@cfg test
+import std::collections::BTreeSet
+
+@cfg test
+import crate::cargo::{Pkg, Target}
+
+@cfg test
+sample_ws : Workspace
+sample_ws = Workspace {
+  dir = String::new (),
+  pkgs = [Pkg {
+    name = "a".to_string (),
+    dir = "a".to_string (),
+    targets = [Target {
+      name = "a".to_string (),
+      kind = "lib".to_string (),
+      src = "a/src/lib.rs".to_string (),
+    }, Target {
+      name = "a".to_string (),
+      kind = "bin".to_string (),
+      src = "a/src/main.rs".to_string (),
+    }, Target {
+      name = "it".to_string (),
+      kind = "test".to_string (),
+      src = "a/tests/it.rs".to_string (),
+    }].to_vec (),
+    deps = Vec::new (),
+  }].to_vec (),
+}
+
+@cfg test
+pick : &str -> Scope -> Pick
+pick name scope = Pick {
+  name = name.to_string (),
+  scope,
+  why = ["changed x".to_string ()].to_vec (),
+}
+
+@cfg test
+set : &[&str] -> BTreeSet String
+set xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "nextest: one command, one filter"
+  sel = Selection::Chosen ([pick "a" (Scope::Part (set (&["x", "y"])) true), pick "b" Scope::Whole, pick "c" (Scope::Part (BTreeSet::new ()) true)].to_vec ()) (Vec::new ()) 3
+  steps = plan Runner::Nextest (&sample_ws ()) (&sel)
+  assert_eq! \-> steps.len () \-> 1
+  want = "(package(=a) & (kind(lib) | kind(bin) | kind(proc-macro)) & test(/^(x|y)::/)) | (package(=a) & not (kind(lib) | kind(bin) | kind(proc-macro))) | package(=b) | (package(=c) & not (kind(lib) | kind(bin) | kind(proc-macro)))"
+  assert_eq! \-> steps[0].args.last ().cloned () \-> Some (want.to_string ())
+  all = plan Runner::Nextest (&sample_ws ()) (&Selection::All ("x".to_string ()))
+  assert_eq! \-> all[0].args \-> strs (&["nextest", "run", "--no-fail-fast", "--workspace"])
+  assert! \-> (plan Runner::Nextest (&sample_ws ()) (&Selection::Chosen (Vec::new ()) (Vec::new ()) 3)).is_empty ()
+
+test "cargo test: filtered unit targets, the integration targets, or the package"
+  sel = Selection::Chosen ([pick "a" (Scope::Part (set (&["x"])) true), pick "b" Scope::Whole].to_vec ()) (Vec::new ()) 2
+  lines = ((plan Runner::CargoTest (&sample_ws ()) (&sel)).iter ().map (\s -> line_of s)).collect () : Vec String
+  assert_eq! \-> lines \-> strs (&["cargo test -p a --lib -- x::", "cargo test -p a --bin a -- x::", "cargo test -p a --test it", "cargo test -p b"])
+  only = Selection::Chosen ([pick "a" (Scope::Part (BTreeSet::new ()) false)].to_vec ()) (Vec::new ()) 2
+  assert! \-> (plan Runner::CargoTest (&sample_ws ()) (&only)).is_empty ()
+  all = plan Runner::CargoTest (&sample_ws ()) (&Selection::All ("x".to_string ()))
+  assert_eq! \-> line_of (&all[0]) \-> "cargo test --workspace --no-fail-fast"
+
+test "assay: one run per suite, or the tree"
+  sel = Selection::Chosen ([pick "a.assay.nix" Scope::Whole].to_vec ()) (Vec::new ()) 2
+  assert_eq! \-> line_of (&(plan Runner::Assay (&sample_ws ()) (&sel))[0]) \-> "assay run a.assay.nix"
+  assert_eq! \-> line_of (&(plan Runner::Assay (&sample_ws ()) (&Selection::All ("x".to_string ())))[0]) \-> "assay run ."
+  assert_eq! \-> quote "a b" \-> "'a b'"
+  assert_eq! \-> quote "" \-> "''"
+
+test "how a selection reads"
+  sel = Selection::Chosen ([pick "a" (Scope::Part (set (&["x", "y"])) true), pick "bb" Scope::Whole, pick "c" (Scope::Part (BTreeSet::new ()) true), pick "d" (Scope::Part (set (&["z"])) false)].to_vec ()) ([Skip {
+    path = "README.md".to_string (),
+    why = "no code names it".to_string (),
+  }].to_vec ()) 5
+  want = "vtest: 3 changed against HEAD; 4 of 5 packages\n  a   unit x y; integration tests: changed x\n  bb  all tests: changed x\n  c   integration tests: changed x\n  d   unit z: changed x\nskipped README.md: no code names it\n"
+  assert_eq! \-> render (&sel) 3 "HEAD" "package" \-> want
+  assert_eq! \-> render (&Selection::All ("why".to_string ())) 1 "main" "package" \-> "vtest: 1 changed against main; all tests: why\n"
+  assert_eq! \-> render (&Selection::Chosen (Vec::new ()) (Vec::new ()) 2) 0 "HEAD" "suite" \-> "vtest: 0 changed against HEAD; no tests reached\n"
+  assert_eq! \-> count (&sel) 9 \-> 4
+  assert_eq! \-> count (&Selection::All ("x".to_string ())) 9 \-> 9

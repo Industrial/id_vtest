@@ -1,19 +1,20 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status, processes, files and
+-- the clock. Plus the program edge: one layer that provides them, and `start`,
+-- which runs the program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
 -- real machine; the program is tested on in-memory capabilities in `app.vlt`.
 
 import std::io::Write
-import std::process::ExitCode
+import std::process::{Command, ExitCode, Stdio}
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
+import std::time::{SystemTime, UNIX_EPOCH}
 
 import id_effect::{Effect, Layer, Never, sync}
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::ports::{AppEnv, Call, Clock, Disk, Exit, Exiting, Files, Printer, Ran, Shell, Spawner, Stderr, Stdout, Ticker, env}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -48,6 +49,70 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
+-- Processes, with nothing on stdin.
+data LiveShell = LiveShell
+
+command_of : &Call -> Command
+command_of c =
+  mut cmd = Command::new (&c.program)
+  cmd.args (&c.args)
+  cmd.current_dir (&c.dir)
+  cmd.stdin (Stdio::null ())
+  cmd
+
+captured : Call -> Ran
+captured c =
+  | (command_of (&c)).output () is Ok o = Ran {
+    code = o.status.code (),
+    out = (String::from_utf8_lossy (&o.stdout)).into_owned (),
+    err = (String::from_utf8_lossy (&o.stderr)).into_owned (),
+  }
+  | _                                    = Ran {
+    code = None,
+    out = String::new (),
+    err = "cannot run {c.program}".to_string (),
+  }
+
+-- The terminal as its output: stdout and stderr inherited.
+inherited : Call -> Option i32
+inherited c = (((command_of (&c)).status ()).ok ()).and_then (\s -> s.code ())
+
+instance Spawner LiveShell
+  run : &Self -> Call -> Effect Ran Never
+  run it c = sync $ move \-> captured c
+  attach : &Self -> Call -> Effect (Option i32) Never
+  attach it c = sync $ move \-> inherited c
+
+data LiveDisk = LiveDisk
+
+millis : SystemTime -> Option u128
+millis t = ((t.duration_since UNIX_EPOCH).ok ()).map (\d -> d.as_millis ())
+
+stamp : String -> Option u128
+stamp path = (((std::fs::metadata (&path)).and_then (\m -> m.modified ())).ok ()).and_then millis
+
+fresh : String
+fresh =
+  dir = (std::env::temp_dir ()).join "vtest-{std::process::id ()}"
+  (std::fs::create_dir_all (&dir)).ok ()
+  dir.to_string_lossy ().into_owned ()
+
+instance Disk LiveDisk
+  read : &Self -> String -> Effect (Option String) Never
+  read it path = sync $ move \-> (std::fs::read_to_string (&path)).ok ()
+  modified : &Self -> String -> Effect (Option u128) Never
+  modified it path = sync $ move \-> stamp path
+  write : &Self -> String -> String -> Effect bool Never
+  write it path text = sync $ move \-> (std::fs::write (&path) (text.as_bytes ())).is_ok ()
+  scratch : &Self -> Effect String Never
+  scratch it = sync $ move \-> fresh ()
+
+data LiveClock = LiveClock
+
+instance Ticker LiveClock
+  now : &Self -> Effect u128 Never
+  now it = sync $ move \-> (millis (SystemTime::now ())).unwrap_or 0
+
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
@@ -58,6 +123,12 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (Shell {
+  inner = Arc::new LiveShell,
+}) (Files {
+  inner = Arc::new LiveDisk,
+}) (Clock {
+  inner = Arc::new LiveClock,
 })
 
 -- The program, on the live environment, with this process's arguments.
@@ -67,6 +138,10 @@ start =
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
   _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
+
+@cfg test
+done : given <A: Send + 'static> Effect A Never -> A
+done eff = (eff.block_on ()).into_result ().expect "never fails"
 
 test "the live capabilities print and keep the status"
   out = (StdoutPrinter.print (String::new ())).block_on ()
@@ -80,3 +155,35 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+
+test "processes: captured, attached, or not there"
+  echo = done (LiveShell.run (Call {
+    program = "sh".to_string (),
+    args = ["-c".to_string (), "echo hi; echo no >&2; exit 3".to_string ()].to_vec (),
+    dir = ".".to_string (),
+  }))
+  assert_eq! \-> echo.code \-> Some 3
+  assert_eq! \-> echo.out \-> "hi\n"
+  assert_eq! \-> echo.err \-> "no\n"
+  gone = done (LiveShell.run (Call {
+    program = "vtest-no-such-program".to_string (),
+    args = Vec::new (),
+    dir = ".".to_string (),
+  }))
+  assert_eq! \-> gone.code \-> None
+  status = done (LiveShell.attach (Call {
+    program = "sh".to_string (),
+    args = ["-c".to_string (), "exit 4".to_string ()].to_vec (),
+    dir = ".".to_string (),
+  }))
+  assert_eq! \-> status \-> Some 4
+
+test "files and the clock"
+  dir = done (LiveDisk.scratch ())
+  path = "{dir}/f.txt"
+  assert! \-> done (LiveDisk.write (path.clone ()) ("text".to_string ()))
+  assert_eq! \-> done (LiveDisk.read (path.clone ())) \-> Some ("text".to_string ())
+  assert! \-> (done (LiveDisk.modified (path.clone ()))).is_some ()
+  assert_eq! \-> done (LiveDisk.modified ("{dir}/none".to_string ())) \-> None
+  assert_eq! \-> done (LiveDisk.read ("{dir}/none".to_string ())) \-> None
+  assert! \-> done (LiveClock.now ()) > 0

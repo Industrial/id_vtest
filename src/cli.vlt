@@ -1,42 +1,103 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vtemplate [NAME]\n       vtemplate --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vtest select  [--base REF] [--lcov FILE]   the tests the change reaches, and why\n       vtest run     [--base REF]                 run them (cargo nextest, cargo test or assay) through vrun\n       vtest mutants [--base REF]                 cargo-mutants on the functions the change touches\n       vtest --version | --help\n\n  The change: the work tree against REF (default HEAD; a branch is diffed from its merge base), untracked files included.\n  --lcov: coverage of the changed tree (default target/cov.lcov) to name changed lines no test runs."
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Verb
+  = Select
+  | Run
+  | Mutants
+
+@derive Debug Clone PartialEq Eq Default
+pub data Opts
+  pub base (Option String)
+  pub lcov (Option String)
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Act Verb Opts
   | Help
   | Version
+
+verb_of : &str -> Option Verb
+verb_of word =
+  | word == "select"  = Some Verb::Select
+  | word == "run"     = Some Verb::Run
+  | word == "mutants" = Some Verb::Mutants
+  | _                 = None
+
+-- The value of `--flag VALUE` or `--flag=VALUE` at `args[i]`, and how many arguments it took.
+valued : &[String] -> usize -> &str -> Option (Result (String, usize) String)
+valued args i flag =
+  arg = args[i].as_str ()
+  eq  = "{flag}="
+  | arg == flag =
+    | i + 1 < args.len () = Some $ Ok ((args[i + 1].clone (), 2))
+    | _                   = Some $ Err "{flag} needs a value"
+  | arg.starts_with (eq.as_str ()) = Some $ Ok (((arg[eq.len () .. arg.len ()]).to_string (), 1))
+  | _                              = None
+
+-- The options after the verb.
+opts_of : &[String] -> Result Opts String
+opts_of args =
+  mut opts = Opts::default ()
+  mut i = 0 : usize
+  mut bad = None : Option String
+  loop
+    | i >= args.len () || bad.is_some () =
+      break
+    | valued args i "--base" is Some r =
+      | r is Ok got  =
+        opts.base := Some got.0
+        i += got.1
+      | r is Err why =
+        bad := Some why
+    | valued args i "--lcov" is Some r =
+      | r is Ok got  =
+        opts.lcov := Some got.0
+        i += got.1
+      | r is Err why =
+        bad := Some why
+    | _ =
+      bad := Some "no option named {args[i]}"
+  | bad is Some why = Err why
+  | _               = Ok opts
 
 -- The arguments after the program's name.
 pub parse_args : &[String] -> Result Command String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
-
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+  | first == "--help" || first == "-h" || first == "help" = Ok Command::Help
+  | first == "--version"                                = Ok Command::Version
+  | first.is_empty ()                                   = Err ("a command: select, run or mutants".to_string ())
+  | verb_of first is Some verb                          = (opts_of (&args[1 .. args.len ()])).map (move \o -> Command::Act verb o)
+  | _                                                   = Err "no command named {first}"
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+test "the three verbs and their options"
+  assert_eq! \-> parse_args (&words (&["select"])) \-> Ok (Command::Act Verb::Select (Opts::default ()))
+  want = Opts {
+    base = Some ("main".to_string ()),
+    lcov = Some ("c.lcov".to_string ()),
+  }
+  assert_eq! \-> parse_args (&words (&["run", "--base", "main", "--lcov=c.lcov"])) \-> Ok (Command::Act Verb::Run want)
+  assert_eq! \-> parse_args (&words (&["mutants", "--base=x"])) \-> Ok (Command::Act Verb::Mutants (Opts {
+    base = Some ("x".to_string ()),
+    lcov = None,
+  }))
 
 test "help and version"
   assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["help"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
 
 test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  assert_eq! \-> parse_args (&[]) \-> Err ("a command: select, run or mutants".to_string ())
+  assert_eq! \-> parse_args (&words (&["frob"])) \-> Err ("no command named frob".to_string ())
+  assert_eq! \-> parse_args (&words (&["run", "--loud"])) \-> Err ("no option named --loud".to_string ())
+  assert_eq! \-> parse_args (&words (&["run", "--base"])) \-> Err ("--base needs a value".to_string ())
+  assert_eq! \-> parse_args (&words (&["run", "--lcov"])) \-> Err ("--lcov needs a value".to_string ())

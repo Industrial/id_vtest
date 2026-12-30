@@ -1,0 +1,583 @@
+-- Which tests a change reaches (pure): the decision, from facts already gathered.
+--
+-- Sound or full. A test is left out only when the facts prove the change cannot
+-- reach it; when they cannot prove that, it is kept, and when nothing can be
+-- decided, everything is selected with the reason.
+--
+-- For a cargo workspace:
+-- - A workspace-wide file (Cargo.lock, the root manifest, toolchain, cargo or
+--   nextest config) selects everything.
+-- - A package's manifest or build script, or a code file the package holds
+--   outside any target directory: the whole package, and every package that
+--   depends on it (dev-dependencies included).
+-- - Code under a library or binary's source directory: that package's unit
+--   tests in the modules the change reaches (vctx impact, followed to a fixed
+--   point), all its integration tests, and every dependent package whole. A
+--   reach that is cut short or unknown makes it all of that package's tests.
+-- - Code of a test, bench or example target: that package's integration tests.
+-- - Any other file counts as the code files that name it (`git grep -F` on its
+--   file name); data under a package's tests/ that nothing names selects that
+--   package whole (tests may read their fixtures by a built path). Anything else
+--   nothing names is skipped, and listed.
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import crate::cargo::{Pkg, Workspace, dependents, inside, owner}
+import crate::impact::Reach
+
+@derive Debug Clone PartialEq Eq
+pub data Scope
+  = Whole
+  | Part (BTreeSet String) bool
+
+@derive Debug Clone PartialEq Eq
+pub data Pick
+  pub name  String
+  pub scope Scope
+  pub why   (Vec String)
+
+@derive Debug Clone PartialEq Eq
+pub data Skip
+  pub path String
+  pub why  String
+
+-- `total`: how many packages (or suites) there are to choose from.
+@derive Debug Clone PartialEq Eq
+pub data Selection
+  = All String
+  | Chosen (Vec Pick) (Vec Skip) usize
+
+-- What `select` decides from. `reach` holds vctx's answer for every file the
+-- closure visited; `refs` the code files naming each data file (a missing key:
+-- the search failed); `roots` the text of each target's root file.
+@derive Debug Clone PartialEq Eq Default
+pub data Facts
+  pub changed (Vec String)
+  pub reach   (BTreeMap String Reach)
+  pub refs    (BTreeMap String (Vec String))
+  pub roots   (BTreeMap String String)
+
+@derive Debug Clone PartialEq Eq
+pub data Class
+  = Global
+  | Manifest Pkg
+  | Source Pkg
+  | TestCode Pkg
+  | Opaque Pkg
+  | TestData Pkg
+  | Data
+  | Outside
+  | Unowned
+
+pub const GLOBAL : [&str; 7] = ["Cargo.lock", "Cargo.toml", "rust-toolchain", "rust-toolchain.toml", ".cargo/config", ".cargo/config.toml", ".config/nextest.toml"]
+
+pub is_code : &str -> bool
+is_code path = path.ends_with ".rs" || path.ends_with ".vlt"
+
+-- The directory of a file ("" at the top).
+pub dir_of : &str -> String
+dir_of path =
+  | path.rfind '/' is Some i = (&path[0 .. i]).to_string ()
+  | _                        = String::new ()
+
+joined : &str -> &str -> String
+joined dir name =
+  | dir.is_empty () = name.to_string ()
+  | _               = "{dir}/{name}"
+
+-- The source directories of a package's library and binaries.
+pub source_dirs : &Pkg -> Vec String
+source_dirs p = ((p.targets.iter ().filter (\t -> t.kind == "lib" || t.kind == "bin")).map (\t -> dir_of (&t.src))).collect ()
+
+test_dirs : &Pkg -> Vec String
+test_dirs p =
+  mut dirs = ((p.targets.iter ().filter (\t -> t.kind == "test" || t.kind == "bench" || t.kind == "example")).map (\t -> dir_of (&t.src))).collect () : Vec String
+  dirs.push (joined (&p.dir) "tests")
+  dirs.push (joined (&p.dir) "benches")
+  dirs.push (joined (&p.dir) "examples")
+  dirs
+
+pub classify : &Workspace -> &str -> Class
+classify ws path =
+  rel =
+    | crate::cargo::relative (&ws.dir) path is Some r = r
+    | ws.dir.is_empty ()                              = path.to_string ()
+    | _                                               = String::new ()
+  | !(inside (&ws.dir) path)            = Outside
+  | GLOBAL.contains (&rel.as_str ()) = Global
+  | owner ws path is Some p             = in_package p path
+  | is_code path                        = Unowned
+  | _                                   = Data
+
+in_package : Pkg -> &str -> Class
+in_package p path =
+  build = p.targets.iter ().any (\t -> t.kind == "build" && t.src == path)
+  | path == joined (&p.dir) "Cargo.toml" || build                     = Class::Manifest p
+  | is_code path && (source_dirs (&p)).iter ().any (\d -> inside d path) = Class::Source p
+  | is_code path && (test_dirs (&p)).iter ().any (\d -> inside d path)   = Class::TestCode p
+  | is_code path                                                       = Class::Opaque p
+  | (test_dirs (&p)).iter ().any (\d -> inside d path)                 = Class::TestData p
+  | _                                                                  = Class::Data
+
+-- The changed files that are data: whose file name the search looks for.
+pub data_files : &Workspace -> &[String] -> Vec String
+data_files ws changed = ((changed.iter ().filter (\c -> classify ws c == Class::Data)).cloned ()).collect ()
+
+-- The source files the change starts from: changed ones, and those naming a changed data file.
+pub seeds : &Workspace -> &Facts -> Vec String
+seeds ws facts =
+  mut out = BTreeSet::new () : BTreeSet String
+  mut it = facts.changed.iter ().chain ((facts.refs.values ()).flatten ())
+  loop
+    Some f = it.next () else break
+    | classify ws f is Class::Source _ = add (&mut out) (f.clone ())
+  out.into_iter ().collect ()
+
+-- Whether vctx's reach of `file` should be followed: source of a package.
+pub followed : &Workspace -> &str -> bool
+followed ws file = classify ws file is Class::Source _
+
+-- The files whose answer the closure needs and does not have: the seeds, and
+-- the files using a name a seed defines.
+pub frontier : &BTreeMap String Reach -> &[String] -> Vec String
+frontier reach seeds =
+  mut out = BTreeSet::new () : BTreeSet String
+  mut it = seeds.iter ()
+  loop
+    Some s = it.next () else break
+    | reach.get s is Some r =
+      out.extend (r.names.iter ().cloned ())
+    | _                     =
+      add (&mut out) (s.clone ())
+  ((out.into_iter ()).filter (\f -> !reach.contains_key (f))).collect ()
+
+-- What the seeds reach, and whether every answer it needed was there and whole:
+-- each seed, every file importing it (directly or through others), every file
+-- using a name only it defines, and every file importing one of those. A file
+-- that is only reached changes no definition, so its own name users do not
+-- count: they reach it through an import.
+pub closure : &BTreeMap String Reach -> &[String] -> (BTreeSet String, bool)
+closure reach seeds =
+  mut seen = (seeds.iter ().cloned ()).collect () : BTreeSet String
+  mut complete = true
+  mut it = seeds.iter ()
+  loop
+    Some s = it.next () else break
+    | reach.get s is Some r =
+      | !r.complete = complete := false
+
+      seen.extend (r.imports.iter ().cloned ())
+      seen.extend (r.names.iter ().cloned ())
+      mut users = r.names.iter ()
+      loop
+        Some n = users.next () else break
+        | reach.get n is Some u =
+          | !u.complete = complete := false
+
+          seen.extend (u.imports.iter ().cloned ())
+        | _                     =
+          complete := false
+    | _                     =
+      complete := false
+  (seen, complete)
+
+has_word : &str -> &str -> bool
+has_word text word =
+  (text.match_indices word).any (\m -> bounded text m.0 (m.0 + word.len ()))
+
+bounded : &str -> usize -> usize -> bool
+bounded text start end =
+  before = (text[0 .. start].chars ().next_back ()).is_none_or (\c -> !(c.is_alphanumeric () || c == '_'))
+  after  = (text[end .. text.len ()].chars ().next ()).is_none_or (\c -> !(c.is_alphanumeric () || c == '_'))
+  before && after
+
+has_tests : &str -> bool
+has_tests text = text.contains "#[test]" || text.contains "#[cfg(test)]" || text.contains "\ntest \""
+
+-- The module path of a source file under `src` (`a/b.rs` -> `a::b`, `a/mod.rs` -> `a`).
+pub module_of : &str -> &str -> Option String
+module_of src file =
+  | crate::cargo::relative src file is Some rel =
+    stem =
+      | rel.ends_with ".vlt" = &rel[0 .. rel.len () - 4]
+      | _                    = &rel[0 .. rel.len () - 3]
+    trimmed =
+      | stem.ends_with "/mod" = &stem[0 .. stem.len () - 4]
+      | _                     = stem
+    | trimmed.is_empty () || trimmed.contains '.' = None
+    | _                                           = Some (trimmed.replace "/" "::")
+  | _                                           = None
+
+-- A package's unit tests the affected files reach: Some modules, or None for all of them.
+pub units : &Pkg -> &Facts -> &BTreeSet String -> &BTreeSet String -> Option (BTreeSet String)
+units p facts affected changed =
+  roots = ((p.targets.iter ().filter (\t -> t.kind == "lib" || t.kind == "bin")).map (\t -> t.src.clone ())).collect () : Vec String
+  texts = ((roots.iter ().map (\r -> (facts.roots.get r).cloned ().unwrap_or_default ())).collect () : Vec String).join "\n"
+  src   = dir_of ((roots.first ()).map_or "" (\r -> r.as_str ()))
+  mut mods = BTreeSet::new () : BTreeSet String
+  mut all = false
+  mut it = affected.iter ()
+  loop
+    Some f = it.next () else break
+    | roots.contains f =
+      | changed.contains f || has_tests ((facts.roots.get f).map_or "" (\t -> t.as_str ())) = all := true
+    | (source_dirs p).iter ().any (\d -> inside d f) =
+      | module_of (&src) f is Some m =
+        first = (m.split "::").next ().unwrap_or ""
+        | has_word (&texts) first = add (&mut mods) m
+        | _                       = all := true
+      | _                          =
+        all := true
+  | all = None
+  | _   = Some mods
+
+-- Add `scope` with `why` to the pick for `name`.
+widen : &mut BTreeMap String Pick -> &str -> Scope -> String -> ()
+widen picks name scope why =
+  pick = (picks.entry (name.to_string ())).or_insert (Pick {
+    name = name.to_string (),
+    scope = Scope::Part (BTreeSet::new ()) false,
+    why = Vec::new (),
+  })
+  pick.scope := merged (&pick.scope) (&scope)
+  | !pick.why.contains (&why) = pick.why.push why
+  ()
+
+merged : &Scope -> &Scope -> Scope
+merged a b =
+  | a is Scope::Part ma ia =
+    | b is Scope::Part mb ib =
+      Scope::Part ((ma.iter ().chain (mb.iter ())).cloned ().collect ()) (*ia || *ib)
+    | _ = Scope::Whole
+  | _ = Scope::Whole
+
+-- The decision for a cargo workspace.
+pub select : &Workspace -> &Facts -> Selection
+select ws facts =
+  global = (facts.changed.iter ()).find (\c -> classify ws c == Class::Global)
+  unowned = (facts.changed.iter ()).find (\c -> classify ws c == Class::Unowned)
+  unsearched = (facts.changed.iter ()).find (\c -> classify ws c == Class::Data && !(facts.refs.contains_key (c.as_str ())))
+  | global is Some g     = All "{g} is read by every package's build"
+  | unowned is Some u    = All "{u} is code in the workspace that no package holds"
+  | unsearched is Some d = All "could not search for what names {d}"
+  | _                    = chosen ws facts
+
+chosen : &Workspace -> &Facts -> Selection
+chosen ws facts =
+  mut picks = BTreeMap::new () : BTreeMap String Pick
+  mut skips = Vec::new () : Vec Skip
+  mut spread = BTreeMap::new () : BTreeMap String String
+  changed = (facts.changed.iter ().cloned ()).collect () : BTreeSet String
+  mut it = facts.changed.iter ()
+  loop
+    Some c = it.next () else break
+    sort = classify ws c
+    | &sort is Class::Manifest p =
+      widen (&mut picks) (&p.name) Scope::Whole "changed {c}"
+      first_seen (&mut spread) (&p.name) c
+    | &sort is Class::Opaque p   =
+      widen (&mut picks) (&p.name) Scope::Whole "changed {c}"
+      first_seen (&mut spread) (&p.name) c
+    | &sort is Class::TestCode p =
+      widen (&mut picks) (&p.name) (Scope::Part (BTreeSet::new ()) true) "changed {c}"
+    | &sort is Class::TestData p =
+      | (facts.refs.get c).is_none_or (\r -> r.is_empty ()) =
+        widen (&mut picks) (&p.name) Scope::Whole "changed {c} (test data)"
+    | &sort is Class::Source p   =
+      first_seen (&mut spread) (&p.name) c
+    | &sort is Class::Outside    =
+      skips.push (Skip {
+        path = c.clone (),
+        why = "outside the cargo workspace".to_string (),
+      })
+    | _                           = ()
+
+    | sort == Class::Data || (sort is Class::TestData _) =
+      named = (facts.refs.get c).cloned ().unwrap_or_default ()
+      | named.is_empty () && sort == Class::Data =
+        skips.push (Skip {
+          path = c.clone (),
+          why = "no code names it".to_string (),
+        })
+      mut each = named.iter ()
+      loop
+        Some n = each.next () else break
+        | classify ws n is Class::Source p   = first_seen (&mut spread) (&p.name) n
+        | classify ws n is Class::TestCode p = widen (&mut picks) (&p.name) (Scope::Part (BTreeSet::new ()) true) "{n} names {c}"
+        | classify ws n is Class::Manifest p =
+          widen (&mut picks) (&p.name) Scope::Whole "{n} names {c}"
+          first_seen (&mut spread) (&p.name) n
+        | classify ws n is Class::Opaque p   =
+          widen (&mut picks) (&p.name) Scope::Whole "{n} names {c}"
+          first_seen (&mut spread) (&p.name) n
+        | _                                  = ()
+  -- Source: the modules reached in each package.
+  starts = seeds ws facts
+  mut pk = ws.pkgs.iter ()
+  loop
+    Some p = pk.next () else break
+    mine = ((starts.iter ().filter (\s -> (classify ws s) == Class::Source (p.clone ()))).cloned ()).collect () : Vec String
+    | !mine.is_empty () =
+      (reached, complete) = closure (&facts.reach) (&mine)
+      why = "changed {mine.join ", "}"
+      | !complete =
+        widen (&mut picks) (&p.name) Scope::Whole "{why} (vctx could not tell what it reaches)"
+      | units p facts (&reached) (&changed) is Some mods =
+        widen (&mut picks) (&p.name) (Scope::Part mods true) why
+      | _ =
+        widen (&mut picks) (&p.name) Scope::Whole why
+  -- Dependents: whole.
+  mut sp = spread.iter ()
+  loop
+    Some (name, _) = sp.next () else break
+    seed = [name.clone ()].into_iter ().collect () : BTreeSet String
+    mut dep = (dependents ws (&seed)).into_iter ()
+    loop
+      Some d = dep.next () else break
+      widen (&mut picks) (&d) Scope::Whole "depends on {name}"
+  Selection::Chosen (picks.into_values ().collect ()) skips (ws.pkgs.len ())
+
+-- The decision for assay suites (`*.assay.nix`): the suites the changed Nix
+-- files reach, through vctx impact; another file counts as the Nix files that
+-- name it.
+pub select_assay : &[String] -> &Facts -> Selection
+select_assay suites facts =
+  mut starts = Vec::new () : Vec String
+  mut skips = Vec::new () : Vec Skip
+  mut unsearched = None : Option String
+  mut it = facts.changed.iter ()
+  loop
+    Some c = it.next () else break
+    | c.ends_with ".nix" = starts.push (c.clone ())
+    | facts.refs.get c is Some named =
+      | named.is_empty () =
+        skips.push (Skip {
+          path = c.clone (),
+          why = "no Nix file names it".to_string (),
+        })
+      starts.extend (named.iter ().cloned ())
+    | _ =
+      unsearched := Some (c.clone ())
+  (reached, complete) = closure (&facts.reach) (&starts)
+  | unsearched is Some d = All "could not search for what names {d}"
+  | !complete            = All "vctx could not tell what {starts.join ", "} reaches"
+  | _                    =
+    picks = (((suites.iter ()).filter (\s -> reached.contains (s.as_str ()))).map (\s -> Pick {
+      name = s.clone (),
+      scope = Scope::Whole,
+      why = [why_suite s (&facts.changed)].to_vec (),
+    })).collect ()
+    Selection::Chosen picks skips (suites.len ())
+
+why_suite : &str -> &[String] -> String
+why_suite suite changed =
+  | changed.iter ().any (\c -> c == suite) = "changed".to_string ()
+  | _                                      = "reached by the change".to_string ()
+
+add : &mut BTreeSet String -> String -> ()
+add set item =
+  set.insert item
+  ()
+
+-- The first changed file that made `name` reach its dependents.
+first_seen : &mut BTreeMap String String -> &str -> &str -> ()
+first_seen spread name path =
+  (spread.entry (name.to_string ())).or_insert (path.to_string ())
+  ()
+
+@cfg test
+import crate::cargo::Target
+
+@cfg test
+target : &str -> &str -> &str -> Target
+target name kind src = Target {
+  name = name.to_string (),
+  kind = kind.to_string (),
+  src = src.to_string (),
+}
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+@cfg test
+package : &str -> Vec Target -> &[&str] -> Pkg
+package name targets deps = Pkg {
+  name = name.to_string (),
+  dir = name.to_string (),
+  targets,
+  deps = strings deps,
+}
+
+-- a (a leaf: a library of Voltaic modules and an integration test), b on a,
+-- c on nothing, d on b (a dev-dependency counts the same).
+@cfg test
+fixture : Workspace
+fixture = Workspace {
+  dir = String::new (),
+  pkgs = [package "a" ([target "a" "lib" "a/src/lib.rs", target "it" "test" "a/tests/it.rs", target "build-script-build" "build" "a/build.rs"].to_vec ()) (&[]), package "b" ([target "b" "lib" "b/src/lib.rs"].to_vec ()) (&["a"]), package "c" ([target "c" "bin" "c/src/main.rs"].to_vec ()) (&[]), package "d" ([target "d" "lib" "d/src/lib.rs"].to_vec ()) (&["b"])].to_vec (),
+}
+
+@cfg test
+answer : &[&str] -> Reach
+answer files = Reach {
+  imports = strings files,
+  names = Vec::new (),
+  complete = true,
+}
+
+-- y.vlt imports x.vlt; lib.rs declares both.
+@cfg test
+facts : &[&str] -> Facts
+facts changed =
+  mut f = Facts::default ()
+  f.changed := strings changed
+  f.reach.insert ("a/src/x.vlt".to_string ()) (answer (&["a/src/y.vlt", "a/src/lib.rs"]))
+  f.reach.insert ("a/src/y.vlt".to_string ()) (answer (&["a/src/lib.rs"]))
+  f.reach.insert ("a/src/lib.rs".to_string ()) (answer (&[]))
+  f.roots.insert ("a/src/lib.rs".to_string ()) ("voltaic!(x, y, z);".to_string ())
+  f
+
+@cfg test
+picked : &Selection -> Vec (String, Scope)
+picked s =
+  | s is Selection::Chosen picks _ _ = (picks.iter ().map (\p -> (p.name.clone (), p.scope.clone ()))).collect ()
+  | _                                = Vec::new ()
+
+@cfg test
+mods : &[&str] -> BTreeSet String
+mods xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "a change in a leaf crate selects its reached modules and its dependents, not the rest"
+  s = select (&fixture ()) (&facts (&["a/src/x.vlt"]))
+  want = [("a".to_string (), Scope::Part (mods (&["x", "y"])) true), ("b".to_string (), Scope::Whole), ("d".to_string (), Scope::Whole)].to_vec ()
+  assert_eq! \-> picked (&s) \-> want
+  | &s is Selection::Chosen picks _ total =
+    assert_eq! \-> *total \-> 4
+    assert_eq! \-> picks[0].why \-> strings (&["changed a/src/x.vlt"])
+    assert_eq! \-> picks[2].why \-> strings (&["depends on a"])
+
+test "a module nothing else reaches selects only its own unit tests"
+  mut f = facts (&["a/src/y.vlt"])
+  s = select (&fixture ()) (&f)
+  assert_eq! \-> (picked (&s))[0] \-> ("a".to_string (), Scope::Part (mods (&["y"])) true)
+  f.reach.remove "a/src/y.vlt"
+  cut = select (&fixture ()) (&f)
+  assert_eq! \-> (picked (&cut))[0] \-> ("a".to_string (), Scope::Whole)
+
+test "a root with tests, a changed root, or an undeclared module is all unit tests"
+  mut f = facts (&["a/src/x.vlt"])
+  f.roots.insert ("a/src/lib.rs".to_string ()) ("voltaic!(x, y);\n#[cfg(test)]\nmod t {{}}".to_string ())
+  assert_eq! \-> (picked (&select (&fixture ()) (&f)))[0].1 \-> Scope::Whole
+  assert_eq! \-> (picked (&select (&fixture ()) (&facts (&["a/src/lib.rs"]))))[0].1 \-> Scope::Whole
+  mut g = facts (&["a/src/w.vlt"])
+  g.reach.insert ("a/src/w.vlt".to_string ()) (answer (&[]))
+  assert_eq! \-> (picked (&select (&fixture ()) (&g)))[0].1 \-> Scope::Whole
+  mut h = facts (&["a/src/z/q.rs"])
+  h.reach.insert ("a/src/z/q.rs".to_string ()) (answer (&[]))
+  assert_eq! \-> (picked (&select (&fixture ()) (&h)))[0].1 \-> Scope::Part (mods (&["z::q"])) true
+
+test "manifests and build scripts are the package whole, with its dependents"
+  s = select (&fixture ()) (&facts (&["a/Cargo.toml"]))
+  assert_eq! \-> picked (&s) \-> [("a".to_string (), Scope::Whole), ("b".to_string (), Scope::Whole), ("d".to_string (), Scope::Whole)].to_vec ()
+  t = select (&fixture ()) (&facts (&["a/build.rs"]))
+  assert_eq! \-> (picked (&t)).len () \-> 3
+  o = select (&fixture ()) (&facts (&["b/xtask.rs"]))
+  assert_eq! \-> picked (&o) \-> [("b".to_string (), Scope::Whole), ("d".to_string (), Scope::Whole)].to_vec ()
+
+test "test code is the package's integration tests, nothing downstream"
+  s = select (&fixture ()) (&facts (&["a/tests/it.rs"]))
+  assert_eq! \-> picked (&s) \-> [("a".to_string (), Scope::Part (BTreeSet::new ()) true)].to_vec ()
+
+test "workspace-wide files and unknown code select everything"
+  assert_eq! \-> select (&fixture ()) (&facts (&["Cargo.lock"])) \-> Selection::All ("Cargo.lock is read by every package's build".to_string ())
+  assert_eq! \-> select (&fixture ()) (&facts (&["src/stray.rs"])) \-> Selection::All ("src/stray.rs is code in the workspace that no package holds".to_string ())
+  assert_eq! \-> select (&fixture ()) (&facts (&["README.md"])) \-> Selection::All ("could not search for what names README.md".to_string ())
+
+test "data counts as the code naming it; unnamed data is skipped, unnamed test data is its package"
+  mut f = facts (&["README.md", "notes.txt", "a/tests/fixtures/in.json"])
+  f.refs.insert ("README.md".to_string ()) (strings (&["a/src/y.vlt", "a/tests/it.rs"]))
+  f.refs.insert ("notes.txt".to_string ()) (Vec::new ())
+  f.refs.insert ("a/tests/fixtures/in.json".to_string ()) (Vec::new ())
+  s = select (&fixture ()) (&f)
+  assert_eq! \-> picked (&s) \-> [("a".to_string (), Scope::Whole), ("b".to_string (), Scope::Whole), ("d".to_string (), Scope::Whole)].to_vec ()
+  | &s is Selection::Chosen picks skips _ =
+    assert_eq! \-> skips.len () \-> 1
+    assert_eq! \-> skips[0].path \-> "notes.txt"
+    assert! \-> picks[0].why.contains (&"changed a/tests/fixtures/in.json (test data)".to_string ()) \-> "{picks[0].why.join " "}"
+  mut g = facts (&["c/data.txt"])
+  g.refs.insert ("c/data.txt".to_string ()) (strings (&["c/src/main.rs", "b/Cargo.toml", "b/xtask.rs", "c/tests/t.rs"]))
+  assert_eq! \-> picked (&select (&fixture ()) (&g)) \-> [("b".to_string (), Scope::Whole), ("c".to_string (), Scope::Whole), ("d".to_string (), Scope::Whole)].to_vec ()
+
+test "outside the workspace is skipped"
+  ws = Workspace {
+    dir = "rust".to_string (),
+    pkgs = Vec::new (),
+  }
+  s = select (&ws) (&facts (&["docs/a.md"]))
+  | &s is Selection::Chosen picks skips total =
+    assert! \-> picks.is_empty ()
+    assert_eq! \-> skips[0].why \-> "outside the cargo workspace"
+    assert_eq! \-> *total \-> 0
+  assert_eq! \-> classify (&ws) "rust/Cargo.lock" \-> Class::Global
+
+test "the closure follows every answer and the frontier is what has none yet"
+  f = facts (&[])
+  starts = strings (&["a/src/x.vlt"])
+  (seen, complete) = closure (&f.reach) (&starts)
+  assert! \-> complete
+  assert_eq! \-> seen.len () \-> 3
+  mut part = BTreeMap::new () : BTreeMap String Reach
+  assert_eq! \-> frontier (&part) (&starts) \-> starts
+  part.insert ("a/src/x.vlt".to_string ()) (Reach {
+    imports = strings (&["a/src/lib.rs"]),
+    names = strings (&["a/src/y.vlt"]),
+    complete = true,
+  })
+  assert_eq! \-> frontier (&part) (&starts) \-> strings (&["a/src/y.vlt"])
+  (_, missing) = closure (&part) (&starts)
+  assert! \-> !missing
+  part.insert ("a/src/y.vlt".to_string ()) (Reach {
+    imports = strings (&["a/src/w.vlt"]),
+    names = strings (&["a/src/never.vlt"]),
+    complete = false,
+  })
+  (wide, cut) = closure (&part) (&starts)
+  assert! \-> !cut
+  assert! \-> wide.contains ("a/src/w.vlt") && !wide.contains ("a/src/never.vlt")
+  assert! \-> followed (&fixture ()) "a/src/y.vlt"
+  assert! \-> !(followed (&fixture ()) "a/tests/it.rs")
+  assert_eq! \-> data_files (&fixture ()) (&strings (&["a/src/x.vlt", "README.md"])) \-> strings (&["README.md"])
+
+test "module paths and words"
+  assert_eq! \-> module_of "a/src" "a/src/x.vlt" \-> Some ("x".to_string ())
+  assert_eq! \-> module_of "a/src" "a/src/p/mod.rs" \-> Some ("p".to_string ())
+  assert_eq! \-> module_of "a/src" "a/src/p/q.rs" \-> Some ("p::q".to_string ())
+  assert_eq! \-> module_of "a/src" "b/src/x.rs" \-> None
+  assert_eq! \-> module_of "a/src" "a/src/x.y.rs" \-> None
+  assert! \-> has_word "voltaic!(cli, ports);" "cli"
+  assert! \-> !(has_word "voltaic!(clix);" "cli")
+  assert_eq! \-> dir_of "x" \-> ""
+
+test "assay suites the change reaches"
+  suites = strings (&["a.assay.nix", "b.assay.nix"])
+  mut f = Facts::default ()
+  f.changed := strings (&["lib.nix", "doc.md", "tool.sh"])
+  f.refs.insert ("doc.md".to_string ()) (Vec::new ())
+  f.refs.insert ("tool.sh".to_string ()) (strings (&["pkg.nix"]))
+  f.reach.insert ("lib.nix".to_string ()) (answer (&["a.assay.nix"]))
+  f.reach.insert ("pkg.nix".to_string ()) (answer (&[]))
+  f.reach.insert ("a.assay.nix".to_string ()) (answer (&[]))
+  s = select_assay (&suites) (&f)
+  assert_eq! \-> picked (&s) \-> [("a.assay.nix".to_string (), Scope::Whole)].to_vec ()
+  | &s is Selection::Chosen picks skips total =
+    assert_eq! \-> picks[0].why \-> strings (&["reached by the change"])
+    assert_eq! \-> skips[0].path \-> "doc.md"
+    assert_eq! \-> *total \-> 2
+  f.changed.push ("b.assay.nix".to_string ())
+  f.reach.insert ("b.assay.nix".to_string ()) (answer (&[]))
+  assert_eq! \-> (picked (&select_assay (&suites) (&f))).len () \-> 2
+  f.reach.remove "pkg.nix"
+  assert! \-> (select_assay (&suites) (&f)) is Selection::All _
+  f.changed.push ("x.txt".to_string ())
+  assert_eq! \-> select_assay (&suites) (&f) \-> Selection::All ("could not search for what names x.txt".to_string ())

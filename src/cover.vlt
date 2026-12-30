@@ -1,0 +1,83 @@
+-- Coverage of the changed tree (lcov, as id_vcov writes it keyed by `.vlt`
+-- paths, or as cargo llvm-cov writes it for `.rs`): which changed lines no test
+-- runs (pure). It never narrows a selection; it tells what the change added
+-- that nothing tests.
+
+import std::collections::BTreeMap
+
+import crate::diff::spans
+
+-- Per file (relative to `root`), the count of each instrumented line.
+pub lcov_of : &str -> &str -> BTreeMap String (BTreeMap usize u64)
+lcov_of text root =
+  mut out = BTreeMap::new () : BTreeMap String (BTreeMap usize u64)
+  mut file = String::new ()
+  mut it = text.lines ()
+  loop
+    Some line = it.next () else break
+    | line.starts_with "SF:" =
+      path = &line[3 .. line.len ()]
+      file := (crate::cargo::relative root path).unwrap_or (path.to_string ())
+    | line.starts_with "DA:" =
+      fields = ((&line[3 .. line.len ()]).split ',').collect () : Vec &str
+      n = ((fields.first ()).and_then (\f -> (f.parse ()).ok ())) : Option usize
+      c = ((fields.get 1).and_then (\f -> (f.parse ()).ok ())) : Option u64
+      | n.zip c is Some (line_no, count) = add (&mut out) (&file) line_no count
+  out
+
+add : &mut BTreeMap String (BTreeMap usize u64) -> &str -> usize -> u64 -> ()
+add out file line count =
+  lines = (out.entry (file.to_string ())).or_default ()
+  slot = (lines.entry line).or_insert 0
+  *slot += count
+  ()
+
+-- The changed lines that are instrumented and ran zero times, as ranges per file.
+pub untested : &BTreeMap String (Vec (usize, usize)) -> &BTreeMap String (BTreeMap usize u64) -> Vec (String, Vec (usize, usize))
+untested hunks cov =
+  mut out = Vec::new () : Vec (String, Vec (usize, usize))
+  mut it = hunks.iter ()
+  loop
+    Some (file, ranges) = it.next () else break
+    | cov.get file is Some lines =
+      zero = ((ranges.iter ().flat_map (\r -> r.0 ..= r.1)).filter (\n -> lines.get n == Some (&0))).collect () : Vec usize
+      | !zero.is_empty () = out.push ((file.clone (), runs (&zero)))
+  out
+
+-- Sorted line numbers as inclusive ranges of consecutive ones.
+runs : &[usize] -> Vec (usize, usize)
+runs lines =
+  mut out = Vec::new () : Vec (usize, usize)
+  mut it = lines.iter ()
+  loop
+    Some n = it.next () else break
+    | out.last_mut () is Some last =
+      | last.1 + 1 == *n = last.1 := *n
+      | _                = out.push ((*n, *n))
+    | _                            = out.push ((*n, *n))
+  out
+
+pub render : &[(String, Vec (usize, usize))] -> &str -> String
+render found source =
+  | found.is_empty () = String::new ()
+  | _                 =
+    rows = ((found.iter ().map (\f -> "  {f.0} {spans (&f.1)}\n")).collect () : Vec String).concat ()
+    "changed lines no test runs ({source}):\n{rows}"
+
+test "lcov records, relative to the root, counts summed"
+  cov = lcov_of "TN:\nSF:/r/src/a.vlt\nDA:3,0\nDA:4,2\nend_of_record\nSF:/r/src/a.vlt\nDA:3,0\nDA:4,1\nend_of_record\nSF:src/b.rs\nDA:1,5\nDA:x,1\nend_of_record\n" "/r"
+  assert_eq! \-> (cov.get "src/a.vlt").and_then (\l -> l.get (&4)) \-> Some (&3)
+  assert_eq! \-> (cov.get "src/a.vlt").and_then (\l -> l.get (&3)) \-> Some (&0)
+  assert_eq! \-> (cov.get "src/b.rs").map (\l -> l.len ()) \-> Some 1
+
+test "changed lines that ran zero times, as ranges"
+  cov = lcov_of "SF:/r/src/a.vlt\nDA:3,0\nDA:4,0\nDA:5,1\nDA:7,0\nDA:9,0\nend_of_record\n" "/r"
+  mut hunks = BTreeMap::new () : BTreeMap String (Vec (usize, usize))
+  hunks.insert ("src/a.vlt".to_string ()) ([(3, 5), (7, 9)].to_vec ())
+  hunks.insert ("src/other.rs".to_string ()) ([(1, 1)].to_vec ())
+  found = untested (&hunks) (&cov)
+  assert_eq! \-> found \-> [("src/a.vlt".to_string (), [(3, 4), (7, 7), (9, 9)].to_vec ())].to_vec ()
+  assert_eq! \-> render (&found) "target/cov.lcov" \-> "changed lines no test runs (target/cov.lcov):\n  src/a.vlt 3-4 7 9\n"
+  assert_eq! \-> render (&[]) "x" \-> ""
+  covered = lcov_of "SF:/r/src/a.vlt\nDA:3,1\nend_of_record\n" "/r"
+  assert! \-> (untested (&hunks) (&covered)).is_empty ()

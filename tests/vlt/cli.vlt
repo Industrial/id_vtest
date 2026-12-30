@@ -1,16 +1,24 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself: what it prints, and its exit codes, on a real cargo
+-- workspace in a real git repository (git and cargo on PATH; vctx optional:
+-- without it a reached package is selected whole).
 
+import std::fs
+import std::path::{Path, PathBuf}
 import std::process::{Command, Output}
 
-const BIN : &str = env! \-> "CARGO_BIN_EXE_vtemplate"
+const BIN : &str = env! \-> "CARGO_BIN_EXE_vtest"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
-run : &[&str] -> Output
-run args =
+run_in : &Path -> &[&str] -> Output
+run_in dir args =
   mut c = Command::new BIN
   c.args args
+  c.current_dir dir
   (c.output ()).expect "the binary runs"
+
+run : &[&str] -> Output
+run args = run_in (Path::new ".") args
 
 out : &Output -> String
 out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
@@ -18,21 +26,104 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
+put : &Path -> &str -> &str -> ()
+put root rel text =
+  path = root.join rel
+  (fs::create_dir_all ((path.parent ()).expect "a parent")).expect "mkdir"
+  (fs::write path text).expect "write"
+  ()
+
+git : &Path -> &[&str] -> ()
+git dir args =
+  mut c = Command::new "git"
+  c.args (&["-c", "user.name=vtest", "-c", "user.email=vtest@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+  c.args args
+  c.current_dir dir
+  o = (c.output ()).expect "git runs"
+  assert! \-> o.status.success () \-> "git {args.join " "}: {String::from_utf8_lossy (&o.stderr)}"
+  ()
+
+manifest : &str -> &str -> String
+manifest name deps = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}"
+
+-- The fixture: a workspace of four crates in a fresh repository. a is a leaf
+-- library (modules x and y, y using x), b depends on a, d on b, c on nothing.
+fixture : &str -> PathBuf
+fixture tag =
+  root = (std::env::temp_dir ()).join "vtest-ws-{tag}-{std::process::id ()}"
+  (fs::remove_dir_all (&root)).ok ()
+  put (&root) "Cargo.toml" "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\nresolver = \"2\"\n"
+  put (&root) "a/Cargo.toml" (&manifest "a" "")
+  put (&root) "a/src/lib.rs" "pub mod x;\npub mod y;\n"
+  put (&root) "a/src/x.rs" "pub fn one() -> u8 {{\n    1\n}}\n"
+  put (&root) "a/src/y.rs" "use crate::x::one;\n\npub fn two() -> u8 {{\n    one() + 1\n}}\n"
+  put (&root) "a/tests/it.rs" "#[test]\nfn two() {{\n    assert_eq!(a::y::two(), 2);\n}}\n"
+  put (&root) "b/Cargo.toml" (&manifest "b" "a = {{ path = \"../a\" }}\n")
+  put (&root) "b/src/lib.rs" "pub fn three() -> u8 {{\n    a::y::two() + 1\n}}\n"
+  put (&root) "c/Cargo.toml" (&manifest "c" "")
+  put (&root) "c/src/lib.rs" "pub fn four() -> u8 {{\n    4\n}}\n"
+  put (&root) "d/Cargo.toml" (&manifest "d" "b = {{ path = \"../b\" }}\n")
+  put (&root) "d/src/lib.rs" "pub fn five() -> u8 {{\n    b::three() + 2\n}}\n"
+  put (&root) "README.md" "a fixture\n"
+  git (&root) (&["init", "-q"])
+  git (&root) (&["add", "-A"])
+  git (&root) (&["commit", "-q", "-m", "fixture"])
+  root
+
+-- The package rows of a selection: the first word of each indented line.
+rows : &str -> Vec String
+rows text = (((text.lines ()).filter (\l -> l.starts_with "  ")).filter_map (\l -> (l.split_whitespace ()).next ().map (\w -> w.to_string ()))).collect ()
+
+test "a change in a leaf crate selects only its tests and its dependents'"
+  root = fixture "leaf"
+  put (&root) "a/src/x.rs" "pub fn one() -> u8 {{\n    2 - 1\n}}\n"
+  s = run_in (&root) (&["select"])
+  text = out (&s)
+  assert_eq! \-> s.status.code () \-> Some 0 \-> "{text}{err (&s)}"
+  assert! \-> text.starts_with "vtest: 1 changed against HEAD; 3 of 4 packages\n" \-> "{text}"
+  want = ((["a", "b", "d"].iter ()).map (\x -> x.to_string ())).collect () : Vec String
+  assert_eq! \-> rows (&text) \-> want
+  (fs::remove_dir_all (&root)).ok ()
+
+test "a change only a dependent sees, a test-only change, and an unnamed file"
+  root = fixture "down"
+  put (&root) "d/src/lib.rs" "pub fn five() -> u8 {{\n    b::three() + 3\n}}\n"
+  put (&root) "a/tests/it.rs" "#[test]\nfn two() {{\n    assert_eq!(a::y::two(), 1 + 1);\n}}\n"
+  put (&root) "NOTES.txt" "untracked\n"
+  s = run_in (&root) (&["select"])
+  text = out (&s)
+  want = ((["a", "d"].iter ()).map (\x -> x.to_string ())).collect () : Vec String
+  assert_eq! \-> rows (&text) \-> want \-> "{text}"
+  assert! \-> text.contains "  a  integration tests: changed a/tests/it.rs\n" \-> "{text}"
+  assert! \-> text.ends_with "skipped NOTES.txt: no code names it\n" \-> "{text}"
+  (fs::remove_dir_all (&root)).ok ()
+
+test "the lock file selects everything; nothing changed selects nothing"
+  root = fixture "lock"
+  none = run_in (&root) (&["select"])
+  assert_eq! \-> out (&none) \-> "vtest: 0 changed against HEAD; no tests reached\n"
+  put (&root) "Cargo.lock" "# changed\n"
+  all = run_in (&root) (&["select"])
+  assert_eq! \-> out (&all) \-> "vtest: 1 changed against HEAD; all tests: Cargo.lock is read by every package's build\n"
+  (fs::remove_dir_all (&root)).ok ()
+
+test "run: the selected tests pass and the status is theirs"
+  root = fixture "run"
+  put (&root) "c/src/lib.rs" "pub fn four() -> u8 {{\n    2 + 2\n}}\n\n#[test]\nfn four_is_four() {{\n    assert_eq!(four(), 4);\n}}\n"
+  r = run_in (&root) (&["run"])
+  text = out (&r)
+  assert_eq! \-> r.status.code () \-> Some 0 \-> "{text}{err (&r)}"
+  assert! \-> text.starts_with "vtest: 1 changed against HEAD; 1 of 4 packages\n  c  " \-> "{text}"
+  assert! \-> text.contains "exit 0 in " \-> "{text}"
+  (fs::remove_dir_all (&root)).ok ()
 
 test "--version says the crate's version"
   v = run (&["--version"])
   assert_eq! \-> v.status.code () \-> Some 0
-  assert_eq! \-> out (&v) \-> format! \-> "vtemplate {VERSION}\n"
+  assert_eq! \-> out (&v) \-> format! \-> "vtest {VERSION}\n"
 
 test "a bad command line exits 2 with the usage on stderr"
   bad = run (&["--loud"])
   assert_eq! \-> bad.status.code () \-> Some 2
   assert_eq! \-> out (&bad) \-> ""
-  assert! \-> (err (&bad)).contains "usage: vtemplate" \-> "{err (&bad)}"
+  assert! \-> (err (&bad)).contains "usage: vtest" \-> "{err (&bad)}"

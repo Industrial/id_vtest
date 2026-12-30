@@ -5,3 +5,4 @@ result-*
 .devenv.flake.nix
 .direnv/
 .pre-commit-config.yaml
+.tmp/

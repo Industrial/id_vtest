@@ -10,7 +10,14 @@ binary `vtest`) and a flake (package, overlay, checks). It is part of a set of
 | Path | What |
 |------|------|
 | `src/cli.vlt` | Pure: the command line |
-| `src/ports.vlt` | The capabilities: every way the program touches the world |
+| `src/diff.vlt` | Pure: git's changed paths and changed lines |
+| `src/cargo.vlt` | Pure: the workspace from `cargo metadata`, owners, dependents |
+| `src/impact.vlt` | Pure: `vctx impact` answers (imports, names, complete) |
+| `src/select.vlt` | Pure: the decision, sound or full |
+| `src/plan.vlt` | Pure: runner commands for a selection, and how it reads |
+| `src/cover.vlt` | Pure: changed lines no test runs, from lcov |
+| `src/mutants.vlt` | Pure: cargo-mutants results, compactly |
+| `src/ports.vlt` | The capabilities: printers, exit status, processes, files, clock |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |

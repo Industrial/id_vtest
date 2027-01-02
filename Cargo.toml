@@ -1,6 +1,6 @@
 [package]
 name = "id_vtest"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 authors = ["Industrial"]
 description = "Run the tests a change reaches: select, run and mutate only what the diff touches"
